@@ -25,6 +25,11 @@
  *   POST /api/subtoken/reset  重置订阅 token
  *   POST /api/reg             注册 WARP 凭证
  *   GET  /api/keys            导出完整凭证（含私钥，仅管理员）
+ *   GET  /api/devices         附加设备列表（脱敏摘要）
+ *   POST /api/devices/add     注册一台附加设备（body: {name}）
+ *   GET  /api/devices/<id>/conf     某台设备的 WireGuard conf（?endpoint=host:port 指定端点（不保存），?raw=1 返回纯文本）
+ *   POST /api/devices/<id>/remove   删除附加设备（仅本地记录）
+ *   POST /api/devices/<id>/rename   重命名附加设备（body: {name}）
  *   GET  /sub?token=...       订阅配置（按 UA 分流：UA 含 shadowrocket 返回小火箭订阅，
  *                             其余返回 mihomo YAML；YAML 会附带 VPN Gate OpenVPN 落地节点，见第 8.2 节）
  *   GET  /stats               公开统计（免鉴权、不读 KV；别名 /api/stats）：实时拉取 admin/ips.json 后
@@ -74,6 +79,10 @@ const KV_AUTH_FAIL = "auth:fail:";
 // VPN Gate 落地节点池快照：{at, nodes}（详见第 8.2 节）
 // v2：节点命名改为「<CC>住宅/机房-<n>」，旧 key（VPNGate-CC-n 命名）不再读取
 const KV_VPNGATE = "vpngate:pool:v2";
+// 附加设备（多设备管理）：数组 [{id, name, privateKey, publicKey, serverPublicKey, addressV4, addressV6, deviceId, token, warpEnabled, created}]
+// 主订阅凭据仍存 KV_WG / KV_MASQUE，与此列表互不影响。
+const KV_DEVICES = "warp:devices:v1";
+const DEVICES_MAX = 50;
 
 const COOKIE_NAME = "warp_auth";
 const COOKIE_MAX_AGE = 2592000;          // 30 天
@@ -3247,6 +3256,241 @@ async function handleKeys(env) {
     return json({ ok: true, wg: wg || null, masque: masque || null });
 }
 
+/* ------------------------------ 附加设备（多设备管理） ------------------------------ */
+
+/** 生成 8 位十六进制设备记录 id（避开已用 id）。 */
+function newDeviceRecordId(existing) {
+    for (let i = 0; i < 16; i++) {
+        const buf = new Uint8Array(4);
+        crypto.getRandomValues(buf);
+        let id = "";
+        for (let j = 0; j < buf.length; j++) id += buf[j].toString(16).padStart(2, "0");
+        if (!existing.some((d) => d.id === id)) return id;
+    }
+    return String(Date.now());
+}
+
+async function readDevices(env) {
+    const list = await kvJson(env, KV_DEVICES);
+    return Array.isArray(list)
+        ? list.filter((d) => d && typeof d === "object" && typeof d.id === "string")
+        : [];
+}
+
+async function saveDevices(env, list) {
+    await kvPutJson(env, KV_DEVICES, list);
+}
+
+/** 设备脱敏摘要（不含私钥 / token）。 */
+function deviceSummary(d) {
+    return {
+        id: d.id,
+        name: d.name || "",
+        deviceId: maskId(d.deviceId),
+        addressV4: d.addressV4 || "",
+        created: Number(d.created) || 0,
+    };
+}
+
+/**
+ * 渲染某台附加设备的 WireGuard 配置文件文本。
+ * @param {object} d 设备记录（含 privateKey / serverPublicKey / addressV4）
+ * @param {string} endpoint host:port
+ * @returns {string} WireGuard .conf 文本
+ */
+function renderDeviceConf(d, endpoint) {
+    return [
+        "[Interface]",
+        `PrivateKey = ${d.privateKey}`,
+        `Address = ${(d.addressV4 || "172.16.0.2")}/32`,
+        "DNS = 1.1.1.1",
+        "MTU = 1280",
+        "",
+        "[Peer]",
+        `PublicKey = ${d.serverPublicKey || WG_SERVER_PUBLIC_KEY}`,
+        "AllowedIPs = 0.0.0.0/0",
+        `Endpoint = ${endpoint}`,
+        "PersistentKeepalive = 25",
+        "",
+    ].join("\n");
+}
+
+/** IPv4 CIDR 的确定性首主机地址（network+1；/31 /32 取 network），非法返回 null。 */
+function firstHostFromCidr(text) {
+    const m = /^([^/\s]+)\/(\d{1,2})$/.exec(String(text || "").trim());
+    if (!m) return null;
+    const base = parseIpv4(m[1]);
+    if (base === null) return null;
+    const prefix = Number(m[2]);
+    if (!Number.isInteger(prefix) || prefix < 0 || prefix > IPV4_PREFIX_MAX) return null;
+    const hostBits = IPV4_PREFIX_MAX - prefix;
+    const size = Math.pow(2, hostBits);
+    const hostMask = size - 1;
+    const network = (base & ~hostMask) >>> 0;
+    const first = prefix <= 30 ? network + 1 : network;
+    return formatIpv4(first >>> 0);
+}
+
+/**
+ * 设备 conf 的 Endpoint 候选列表（下拉框用）。
+ * 对 AmneziaWG 端点配置做**确定性**展开：CIDR 条目取网段首主机（network+1），
+ * 端口交叉 ports 列表（自带显式端口的条目只出 1 个）。这样每次刷新选项稳定，
+ * 不会像订阅生成那样随机取主机地址。
+ */
+// 各 WARP 入口 host 的 colo（2026-12-19 从家里 99.1 以家宽视角实测：https://<ip>/cdn-cgi/trace，SNI=cloudflare.com）。
+// anycast 网络下你落到哪个 colo 取决于你的网络到 CF 的路由 —— 换个网络/运营商可能不同，仅当参考。
+const DEVICE_ENDPOINT_COLOS = {
+    "8.6.112.1": "SJC",
+    "8.35.211.1": "SJC",
+    "8.39.125.1": "LAX",
+    "8.39.204.1": "LAX",
+    "8.39.214.1": "LAX",
+    "8.47.69.1": "LAX",
+    "162.159.192.1": "LAX",
+    "162.159.195.1": "SJC",
+    "188.114.96.1": "LAX",
+    "188.114.97.1": "SJC",
+    "188.114.98.1": "LAX",
+    "188.114.99.1": "LAX",
+    "162.159.198.1": "LAX",
+    "162.159.199.1": "LAX",
+    "engage.cloudflareclient.com": "LAX"   // DNS 解析到 162.159.192.1
+};
+
+// 设备 conf 的默认 Endpoint（「默认（自动）」用的）：官方 WARP 客户端同款域名，
+// DNS 解析到 CF anycast 池（当前 162.159.192.1），不用写死单个 IP。
+const DEVICE_DEFAULT_ENDPOINT = "engage.cloudflareclient.com:4500";
+
+async function deviceEndpointOptions(env, ua) {
+    try {
+        const endpoints = await resolveEndpoints(env, ua);
+        const cfg = endpointConfig(PROTOCOL_AWG, endpoints) || {};
+        const rawIps = Array.isArray(cfg.ips) ? cfg.ips : [];
+        const rawPorts = Array.isArray(cfg.ports) && cfg.ports.length ? cfg.ports : [AWG_DEFAULT_PORT];
+
+        const out = [];
+        const seen = new Set();
+        const add = (host, port) => {
+            const s = `${host}:${port}`;
+            if (!seen.has(s)) { seen.add(s); out.push(s); }
+        };
+
+        for (const entry of rawIps) {
+            const preset = explicitPortOf(entry);
+            let ip = parseEndpoint(entry, AWG_DEFAULT_PORT, { ip: AWG_DEFAULT_IP, port: AWG_DEFAULT_PORT }).ip;
+            if (ip.includes("/")) ip = firstHostFromCidr(ip) || AWG_DEFAULT_IP;
+            if (preset > 0) {
+                add(ip, preset);
+            } else {
+                for (const p of rawPorts) add(ip, normalizePort(p) || AWG_DEFAULT_PORT);
+            }
+        }
+        return out;
+    } catch {
+        return [];
+    }
+}
+
+/** 校验 Endpoint 查询参数（host:port，仅允许常规字符；非法返回空串）。 */
+function sanitizeDeviceEndpoint(value) {
+    const s = String(value === null || value === undefined ? "" : value).trim();
+    if (!s || s.length > 255 || /\s/.test(s)) return "";
+    return s;
+}
+
+async function handleDeviceList(env) {
+    const list = await readDevices(env);
+    return json({ ok: true, devices: list.map(deviceSummary) });
+}
+
+async function handleDeviceAdd(env, request) {
+    let payload = {};
+    try { payload = await request.json(); } catch { payload = {}; }
+    if (!payload || typeof payload !== "object") payload = {};
+
+    const rawName = String(payload.name === null || payload.name === undefined ? "" : payload.name).trim();
+    const name = rawName.slice(0, 32) || "未命名设备";
+
+    const list = await readDevices(env);
+    if (list.length >= DEVICES_MAX) {
+        return json({ ok: false, error: `附加设备数量已达上限（${DEVICES_MAX}）` }, 400);
+    }
+
+    const stats = { tries: 0 };
+    let dev;
+    try {
+        dev = await registerWireguard(stats);
+    } catch (e) {
+        const rateLimited = e && e.code === "RATE_LIMITED";
+        return json({
+            ok: false,
+            error: errText(e) || "注册失败",
+            code: (e && e.code) || "FAILED",
+        }, rateLimited ? 429 : 502);
+    }
+
+    const record = {
+        id: newDeviceRecordId(list),
+        name,
+        privateKey: dev.privateKey,
+        publicKey: dev.publicKey,
+        serverPublicKey: dev.serverPublicKey,
+        addressV4: dev.addressV4,
+        addressV6: dev.addressV6,
+        deviceId: dev.deviceId,
+        token: dev.token,
+        warpEnabled: dev.warpEnabled,
+        created: Date.now(),
+    };
+    list.push(record);
+    await saveDevices(env, list);
+    return json({ ok: true, device: deviceSummary(record) });
+}
+
+async function handleDeviceConf(env, url, id, ua) {
+    const list = await readDevices(env);
+    const record = list.find((d) => d.id === id);
+    if (!record) return json({ ok: false, error: "设备不存在" }, 404);
+
+    const options = await deviceEndpointOptions(env, ua);
+
+    // Endpoint 不保存：只用下拉框当前选的值（?endpoint=），缺省用内置默认域名，实时渲染对应 conf
+    const endpoint = sanitizeDeviceEndpoint(url.searchParams.get("endpoint")) || DEVICE_DEFAULT_ENDPOINT;
+
+    const conf = renderDeviceConf(record, endpoint);
+
+    if (url.searchParams.get("raw") === "1") {
+        return new Response(conf, { status: 200, headers: TEXT_HEADERS });
+    }
+    return json({ ok: true, id: record.id, name: record.name || "", endpoint, endpoints: options, endpointColos: DEVICE_ENDPOINT_COLOS, defaultEndpoint: DEVICE_DEFAULT_ENDPOINT, conf });
+}
+
+async function handleDeviceRename(env, request, id) {
+    let payload = {};
+    try { payload = await request.json(); } catch { payload = {}; }
+    if (!payload || typeof payload !== "object") payload = {};
+
+    const rawName = String(payload.name === null || payload.name === undefined ? "" : payload.name).trim();
+    if (!rawName) return json({ ok: false, error: "设备名不能为空" }, 400);
+    const name = rawName.slice(0, 32);
+
+    const list = await readDevices(env);
+    const dev = list.find((d) => d.id === id);
+    if (!dev) return json({ ok: false, error: "设备不存在" }, 404);
+    dev.name = name;
+    await saveDevices(env, list);
+    return json({ ok: true, device: deviceSummary(dev) });
+}
+
+async function handleDeviceRemove(env, id) {
+    const list = await readDevices(env);
+    const idx = list.findIndex((d) => d.id === id);
+    if (idx === -1) return json({ ok: false, error: "设备不存在" }, 404);
+    list.splice(idx, 1);
+    await saveDevices(env, list);
+    return json({ ok: true, id });
+}
+
 /**
  * 按请求 UA 判断是否为 Shadowrocket（小火箭）客户端。
  * 判定规则：UA 全小写后包含 "shadowrocket"（小火箭拉订阅时的 UA 含该词）。
@@ -3432,6 +3676,31 @@ export default {
                 if (pathname === "/api/keys") {
                     if (method !== "GET") return json({ ok: false, error: "请用 GET" }, 405);
                     return await handleKeys(env);
+                }
+                if (pathname === "/api/devices") {
+                    if (method !== "GET") return json({ ok: false, error: "请用 GET" }, 405);
+                    return await handleDeviceList(env);
+                }
+                if (pathname === "/api/devices/add") {
+                    if (method !== "POST") return json({ ok: false, error: "请用 POST" }, 405);
+                    return await handleDeviceAdd(env, request);
+                }
+                if (pathname.startsWith("/api/devices/")) {
+                    const rest = pathname.slice("/api/devices/".length).split("/");
+                    let id = "";
+                    try { id = decodeURIComponent(rest[0] || ""); } catch { id = ""; }
+                    if (rest.length === 2 && rest[1] === "conf") {
+                        if (method !== "GET") return json({ ok: false, error: "请用 GET" }, 405);
+                        return await handleDeviceConf(env, url, id, ua);
+                    }
+                    if (rest.length === 2 && rest[1] === "remove") {
+                        if (method !== "POST") return json({ ok: false, error: "请用 POST" }, 405);
+                        return await handleDeviceRemove(env, id);
+                    }
+                    if (rest.length === 2 && rest[1] === "rename") {
+                        if (method !== "POST") return json({ ok: false, error: "请用 POST" }, 405);
+                        return await handleDeviceRename(env, request, id);
+                    }
                 }
                 return json({ ok: false, error: "未知接口" }, 404);
             }

@@ -32,6 +32,7 @@
     <symbol id="i-logout" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/></symbol>
     <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2 3 14h8l-1 8 11-13h-8l0-7z"/></symbol>
     <symbol id="i-key" viewBox="0 0 24 24"><circle cx="7.5" cy="15.5" r="3.8"/><path d="m10.3 12.7 9.2-9.2"/><path d="m16.5 6.5 2.6 2.6"/><path d="m13.8 9.2 2.2 2.2"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/></symbol>
     <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13.5a4.5 4.5 0 0 0 6.7.4l2.6-2.6a4.5 4.5 0 0 0-6.4-6.4l-1.5 1.5"/><path d="M14 10.5a4.5 4.5 0 0 0-6.7-.4l-2.6 2.6a4.5 4.5 0 0 0 6.4 6.4l1.5-1.5"/></symbol>
     <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-5-6-5"/><path d="M12 19h8"/></symbol>
     <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 21.5s7.8-3.6 7.8-9.8V5.2L12 2.2 4.2 5.2v6.5c0 6.2 7.8 9.8 7.8 9.8z"/><path d="m8.7 11.9 2.3 2.3 4.4-4.6"/></symbol>
@@ -362,6 +363,59 @@
                         <span id="btn-init-text">初始化注册</span>
                     </button>
                 </div>
+            </section>
+
+            <!-- 附加设备：额外的 WireGuard 设备凭据（每台一份 conf / 二维码） -->
+            <section class="panel" aria-label="附加设备">
+                <div class="panel-head">
+                    <div class="panel-title">
+                        <span class="panel-icon" aria-hidden="true"><svg class="icon"><use href="#i-nodes"></use></svg></span>
+                        <div>
+                            <h2>附加设备</h2>
+                            <p>每台设备一份独立 WireGuard 凭据，可导出 conf / 二维码</p>
+                        </div>
+                    </div>
+                    <span class="chip is-muted" id="dev-badge"><span class="chip-dot"></span><span id="dev-badge-text">读取中</span></span>
+                </div>
+
+                <div class="dev-add">
+                    <input class="dev-input" id="dev-name" type="text" maxlength="32" placeholder="设备名（如 手机2）" autocomplete="off" aria-label="新设备名称">
+                    <button class="btn btn-primary" id="btn-dev-add" type="button">
+                        <svg class="icon" aria-hidden="true"><use href="#i-import"></use></svg>
+                        <span>添加设备</span>
+                    </button>
+                </div>
+
+                <div class="dev-list" id="dev-list">
+                    <p class="dev-empty">还没有附加设备。输入名字点「添加设备」会注册一份新的 WARP WireGuard 凭据。</p>
+                </div>
+
+                <!-- 设备 conf 面板模板：展开某台设备时 JS 克隆一份挂进它自己的卡片（每台设备独立面板，可多台同时展开） -->
+                <template id="dev-conf-tpl">
+                    <div class="dev-conf-wrap">
+                        <div class="dev-endpoint-row">
+                            <span class="key-label">Endpoint</span>
+                            <select class="dev-input dev-endpoint-input" aria-label="Endpoint"></select>
+                        </div>
+                        <div class="dev-conf-grid">
+                            <div class="key-label-row">
+                                <span class="key-label">WireGuard conf</span>
+                                <div class="key-actions">
+                                    <button class="mini-btn dev-conf-copy" type="button">
+                                        <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg><span>复制 conf</span>
+                                    </button>
+                                    <button class="mini-btn dev-conf-close" type="button">
+                                        <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg><span>收起</span>
+                                    </button>
+                                </div>
+                            </div>
+                            <div class="dev-conf-body">
+                                <div class="dev-qr-box"></div>
+                                <pre class="dev-conf-text"></pre>
+                            </div>
+                        </div>
+                    </div>
+                </template>
             </section>
 
             <!-- 运行日志 -->
