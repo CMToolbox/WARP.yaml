@@ -264,7 +264,7 @@ YAML 订阅在生成时同步取一份 VPN Gate 的公共中继列表，渲染�
 | POST | `/api/subtoken/reset` | 是 | 重新生成订阅 token |
 | POST | `/api/reg` | 是 | 注册凭证（`stage`: `wg` / `masque` / `all`） |
 | GET | `/api/keys` | 是 | 导出完整凭证（含私钥） |
-| GET | `/api/devices` | 是 | 附加设备列表（脱敏摘要：`id` / `name` / `addressV4` / `created`） |
+| GET | `/api/devices` | 是 | 附加设备列表（脱敏摘要：`id` / `name` / `deviceId`（前 8 位脱敏）/ `addressV4` / `created`） |
 | POST | `/api/devices/add` | 是 | 注册一台附加设备（body `{"name":"手机2"}`；每次调用注册一份新的 WARP WireGuard 凭据） |
 | GET | `/api/devices/<id>/conf` | 是 | 该设备的 WireGuard conf：JSON `{ok,id,name,endpoint,endpoints,defaultEndpoint,conf}`；`?endpoint=host:port` 指定端点（不保存，缺省 = `engage.cloudflareclient.com:4500`），`?raw=1` 返回纯 `text/plain` |
 | POST | `/api/devices/<id>/remove` | 是 | 删除附加设备（仅删本地记录；不影响主凭证与订阅） |

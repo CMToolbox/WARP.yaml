@@ -3286,6 +3286,7 @@ function deviceSummary(d) {
     return {
         id: d.id,
         name: d.name || "",
+        deviceId: maskId(d.deviceId),
         addressV4: d.addressV4 || "",
         created: Number(d.created) || 0,
     };
