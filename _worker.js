@@ -76,7 +76,8 @@ const KV_MASQUE = "warp:masque:v1";
 const KV_SUB_TOKEN = "auth:subToken";
 // 注：登录失败计数不再落 KV，改为 isolate 级内存 Map（第 11.1 节 LOGIN_FAIL_STORE）。
 // 旧版本曾写入的登录失败计数 KV 键已废弃，本版本对它不再有任何读 / 写 / 删操作。
-// VPN Gate 落地节点池快照：{at, nodes}（详见第 8.2 节）
+// VPN Gate 落地节点库存快照：{at, nodes}（详见第 8.2 节）。每次 YAML /sub 先直读它，
+// 上游成功后立刻用最新版（≤24 个）原样覆写，不设过期；上游失败保持原样。
 // v2：节点命名改为「<CC>住宅/机房-<n>」，旧 key（VPNGate-CC-n 命名）不再读取
 const KV_VPNGATE = "vpngate:pool:v2";
 
@@ -222,15 +223,15 @@ function safeEqual(a, b) {
 /* ------------------------- 3.1 KV 内存缓存层 -------------------------
  *
  * 背景：KV 的每日读额度很紧（免费额度一天 10 万次读）。管理面板打开一轮会读 6 次
- * （/api/status 3 次、/api/keys 2 次、/api/subtoken 1 次），每次 /sub 拉订阅要读 4 次
- * （订阅 token、warp:wg:v1、warp:masque:v1、vpngate:pool:v2）。模板被大量拉取时额度
- * 先被读请求耗尽。因此在这里建一层模块级内存缓存，把热路径的 KV 读降到
+ * （/api/status 3 次、/api/keys 2 次、/api/subtoken 1 次），每次 /sub 拉订阅要读 3 次
+ * （订阅 token、warp:wg:v1、warp:masque:v1；VPN Gate 库存键 vpngate:pool:v2 故意不进本缓存）。
+ * 模板被大量拉取时额度先被读请求耗尽。因此在这里建一层模块级内存缓存，把热路径的 KV 读降到
  * 「每个 isolate 生命周期内基本每类数据各一次」。
  *
  * 设计
  *   - 隔离：缓存以 env.KV 绑定对象为键（WeakMap）。不同绑定 / 不同测试 mock 之间绝不串
  *     数据；绑定对象本身被回收时整份缓存随之消失。
- *   - 内容：KV 里存的解析后的 JSON 对象（wg / masque / 订阅 token 记录 / vpngate 池）。
+ *   - 内容：KV 里存的解析后的 JSON 对象（wg / masque / 订阅 token 记录）。
  *     命中时不再调用 env.KV.get。
  *   - TTL：默认 KV_CACHE_TTL_MS（300s，即 5 分钟），可用环境变量 env.KV_CACHE_TTL（单位：秒）
  *     覆盖；非法值回退默认，0 或负数彻底关闭缓存（全部读写直连 KV，行为与改动前等价）。
@@ -238,12 +239,18 @@ function safeEqual(a, b) {
  *     无法把缓存 TTL 调到 5 分钟以上。TTL 是跨 isolate 的最终一致上限：别的实例重置 token
  *     或重新初始化后，本实例最多在一个 TTL 内仍按旧值服务。过期后惰性回源。
  *   - 写穿透：kvPutJson 成功写入后立刻刷新缓存（expireAt = now + TTL）。重新初始化、
- *     重置订阅 token、首次生成 token、VPN Gate 池回写之后，同实例下一次读一定是最新值。
+ *     重置订阅 token、首次生成 token、VPN Gate 库存回写之后，同实例下一次读一定是最新值
+ *     （VPN Gate 库存键不在白名单，写后由下一次直读 KV 拿到新值）。
  *   - 并发去重：同一 key 同一时刻只发一次 env.KV.get，并发调用方共享同一个 in-flight
  *     Promise；Promise 结束（成功或失败）立即摘掉记录，临时失败不会被固化。
  *   - 失败不缓存：KV 返回空 / JSON 损坏时只去重不写缓存，避免初始化完成后长期读到空值。
  *   - 对象防污染：缓存本体只在内部持有，进出都做一次浅拷贝（cloneKvCachedValue），调用方
- *     原地改对象不会污染缓存；嵌套结构（如 vpngate nodes 数组里的节点对象）按只读约定共享。
+ *     原地改对象不会污染缓存；嵌套结构（元素对象，以及带 nodes 数组时只额外复制一层数组）
+ *     按只读约定共享。
+ *   - 不进白名单的键：vpngate:pool:v2（VPN Gate 落地节点库存）故意不在 KV_CACHE_KEYS 里。
+ *     每次 YAML /sub 都要读「真实库存」：上游成功要立即用最新版覆写它，上游失败则要靠它兜底，
+ *     一旦被 isolate 内存缓存 5 分钟，同实例会拿旧库存覆盖新写的池 / 看不到别处写入的库存。
+ *     因此该键的 kvJson / kvPutJson 一律直连 KV（每请求 1 次 get、上游成功时 1 次 put）。
  *   - 安全状态不进本缓存：登录防爆破计数早已不落 KV，现在是 isolate 级纯内存 Map
  *     （LOGIN_FAIL_STORE，按 IP 计数、10 分钟滑动 TTL、带容量上限，详见第 11.1 节），
  *     全程不读不写 KV，也不经过本缓存层。其语义是「单 isolate 尽力限流」：跨 isolate
@@ -253,8 +260,11 @@ function safeEqual(a, b) {
  * 在 Cloudflare 面板（Workers / Pages 的环境变量）里直接加这个变量即可，无需改配置。
  * ------------------------------------------------------------------------- */
 
-/** 走内存缓存的 KV 键白名单（安全状态不在其中；登录失败计数根本不落 KV）。 */
-const KV_CACHE_KEYS = new Set([KV_WG, KV_MASQUE, KV_SUB_TOKEN, KV_VPNGATE]);
+/**
+ * 走内存缓存的 KV 键白名单（安全状态与 VPN Gate 库存不在其中；登录失败计数根本不落 KV）。
+ * 注：KV_VPNGATE 故意不在这里——每次 YAML /sub 都要直读真实库存并可能立刻覆写，见第 3.1 节。
+ */
+const KV_CACHE_KEYS = new Set([KV_WG, KV_MASQUE, KV_SUB_TOKEN]);
 /** 默认缓存 TTL（毫秒，5 分钟）：也是默认值与上限，同时是跨 isolate 最终一致的最大延迟。 */
 const KV_CACHE_TTL_MS = 300000;
 /** 缓存 TTL 硬上限（毫秒，5 分钟）：env.KV_CACHE_TTL 超过它时一律截断到该值。 */
@@ -325,7 +335,7 @@ function kvInflightOf(kv) {
 
 /**
  * 缓存值浅拷贝：返回副本而不是缓存本体，防止调用方原地改对象污染缓存。
- * vpngate 池额外复制一层 nodes 数组（元素对象按只读约定共享）。
+ * 带 nodes 数组的对象额外复制一层 nodes 数组（元素对象按只读约定共享）。
  * @param {object|null} value 缓存中的对象
  * @returns {object|null} 浅拷贝
  */
@@ -441,7 +451,8 @@ function clearKvCache(kv, key) {
 }
 
 /**
- * 读 KV JSON（走内存缓存，见第 3.1 节）。缺失 / 值损坏 / KV 抛错一律返回 null。
+ * 读 KV JSON（走内存缓存，见第 3.1 节；不在白名单的键如 vpngate:pool:v2 直连 KV）。
+ * 缺失 / 值损坏 / KV 抛错一律返回 null。
  * @param {object} env Worker 环境
  * @param {string} key KV 键
  * @returns {Promise<object|null>} 解析结果副本
@@ -455,7 +466,7 @@ async function kvJson(env, key) {
 }
 
 /**
- * 写 KV JSON；写成功后写穿透刷新内存缓存（见第 3.1 节）。
+ * 写 KV JSON；写成功后写穿透刷新内存缓存（见第 3.1 节；不在白名单的键不写缓存）。
  * @param {object} env Worker 环境
  * @param {string} key KV 键
  * @param {object} value 待写入对象
@@ -1296,8 +1307,11 @@ const MIHOMO_TEMPLATE = `
 #   __VPNGATE_PROXIES__  位于 proxies: 之下（__PROXIES__ 行之后），独占一行（保留 2 空格缩进）。
 #                   生成时被替换为 VPN Gate OpenVPN 落地节点列表项；无可用节点时整行删除。
 #   __LANDING_PROXIES__  位于「🏠 落地选择」分组的 proxies: 行（独占该行的值位置）。
-#                   生成时被替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "JP住宅-1", ...]。
+#                   生成时被替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "AU住宅-1", "JP住宅-1", ...]。
 #                   首项固定为「🚀 节点选择」= 不套落地（沿用 🚀 节点选择 的结果）。
+#                   其余成员先排序再添加：国家代码 ASCII 升序 → 住宅优先于机房 → 序号数值升序
+#                   （故 JP住宅-2 排在 JP住宅-10 前、JP住宅-* 全部排在 JP机房-* 前）。
+#                   排序只作用于本分组，proxies: 里的落地节点定义顺序（库存 + 上游合并顺序）不变。
 #
 # 校验（生成后必做，替换后的成品文件）：
 #   mihomo -t -f ./warp.yaml
@@ -1452,7 +1466,8 @@ proxy-groups:
     interval: 150
     tolerance: 50
     proxies: [__NODE_NAMES__]
-  # 住宅落地出口：默认首项「🚀 节点选择」= 不追加落地（沿用 🚀 节点选择 的结果，保持原行为）；
+  # 住宅落地出口：默认首项（0 号）固定「🚀 节点选择」= 不追加落地（沿用 🚀 节点选择 的结果，保持原行为）；
+  # 其余成员按「国家代码升序 → 住宅优先于机房 → 序号数值升序」排序后再添加（避免多国节点交错）；
   # 选中任一落地节点即链式：🚀 节点选择（WARP 载体，见节点块的 dialer-proxy）→ VPN Gate OpenVPN 出口
   # 注意：mihomo 的 openvpn 出站只支持 TCP，VPN Gate 侧也只发 IPv4（节点块里 udp: true 仅为内核 outbound 宣告）
   - name: "🏠 落地选择"
@@ -2458,18 +2473,88 @@ function renderNodeNames(nodeNames) {
 }
 
 /**
- * 把「🏠 落地选择」分组的成员列表渲染成流式列表（`["🚀 节点选择"]` 或 `["🚀 节点选择", "JP住宅-1", ...]`）。
+ * 落地节点名的分解正则（带捕获组）：国家代码 / 类别（住宅|机房）/ 序号。
+ * 合法形态与 VPNGATE_NAME_RE（`^[A-Z0-9]+(?:住宅|机房)-[1-9]\d*$`）完全一致，仅供排序取键使用；
+ * 改动命名规则时这两处必须同步（VPNGATE_NAME_RE 是校验，本正则只负责拆出排序用的三段）。
+ */
+const VPNGATE_SORT_NAME_RE = /^([A-Z0-9]+)(住宅|机房)-([1-9]\d*)$/;
+/** 落地节点类别在「🏠 落地选择」成员列表里的排序优先级：住宅在前（0），机房在后（1）。 */
+const VPNGATE_SORT_RANK_HOME = 0;
+const VPNGATE_SORT_RANK_IDC = 1;
+
+/**
+ * 把成员名归一化成字符串（null / undefined 视为空串，与原渲染行为的「跳过空名」一致）。
+ * @param {*} name 任意成员值
+ * @returns {string} 归一化后的字符串（可能为空串）
+ */
+function normalizeVpnGateName(name) {
+    return name === null || name === undefined ? "" : String(name);
+}
+
+/**
+ * 取落地节点名的排序键：国家代码 / 类别优先级 / 序号数值。
+ * 名字不符合 VPNGATE_NAME_RE 时返回 null（调用方按「非法名排在所有合法名之后」处理）。
+ * @param {string} name 归一化后的节点名
+ * @returns {{cc: string, rank: number, index: number}|null} 排序键；非法名返回 null
+ */
+function vpnGateSortKey(name) {
+    const parts = VPNGATE_SORT_NAME_RE.exec(name);
+    if (parts === null) return null;
+    return {
+        cc: parts[1],
+        rank: parts[2] === VPNGATE_LABEL_HOME ? VPNGATE_SORT_RANK_HOME : VPNGATE_SORT_RANK_IDC,
+        index: Number(parts[3]),
+    };
+}
+
+/**
+ * 「🏠 落地选择」成员列表的排序比较器（内部函数，不导出；纯函数、确定性、严格全序，绝不返回 NaN）。
+ *
+ * 排序键优先级：
+ *   1. 国家代码（名字前缀 `[A-Z0-9]+`）按 ASCII 升序（`AU` < `JP` < `KR` → 同国节点连成一段）；
+ *   2. 同一国家内 `住宅` 排在 `机房` 前（VPNGATE_LABEL_HOME 优先于 VPNGATE_LABEL_IDC）；
+ *   3. 同一国家 + 类别内序号按数值升序（`JP住宅-2` 在 `JP住宅-10` 前，不做字典序比较）；
+ * 不符合 VPNGATE_NAME_RE 的名字（防御性分支，正常流程不会出现）排在所有合法名之后，按字符串码升序；
+ * 键完全相同时返回 0，由 sort 的稳定性保持原有相对顺序。
+ * @param {*} a 成员名
+ * @param {*} b 成员名
+ * @returns {number} 负数 / 0 / 正数（-1 / 0 / 1）
+ */
+function compareVpnGateNames(a, b) {
+    const sa = normalizeVpnGateName(a);
+    const sb = normalizeVpnGateName(b);
+    const ka = vpnGateSortKey(sa);
+    const kb = vpnGateSortKey(sb);
+    // 非法名一律排后；两个都非法时按字符串码升序，保证全序
+    if (ka === null || kb === null) {
+        if (ka === null && kb === null) return sa < sb ? -1 : sa > sb ? 1 : 0;
+        return ka === null ? 1 : -1;
+    }
+    if (ka.cc !== kb.cc) return ka.cc < kb.cc ? -1 : 1;
+    if (ka.rank !== kb.rank) return ka.rank < kb.rank ? -1 : 1;
+    // 用比较而非相减：序号极大时 Number 会溢出成 Infinity，相减会得到 NaN（比较不会）
+    if (ka.index !== kb.index) return ka.index < kb.index ? -1 : 1;
+    return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
+/**
+ * 把「🏠 落地选择」分组的成员列表渲染成流式列表（`["🚀 节点选择"]` 或 `["🚀 节点选择", "AU住宅-1", "JP住宅-1", ...]`）。
  * 首项固定为「🚀 节点选择」= 不套落地（沿用 🚀 节点选择 的结果，行为等价于「不套落地」）；
+ * 其余成员先排序再添加（见 compareVpnGateNames：国家代码升序 → 住宅优先于机房 → 序号数值升序），
+ * 避免多国节点交错、序号跳跃；空名（null / undefined / ""）照旧跳过；不修改传入数组。
  * 所有项（含首项）统一 JSON.stringify：组名含 emoji 与空格，带双引号才能被 YAML 正确解析。
- * @param {string[]} vpnGateNames 落地节点名列表
+ * @param {string[]} vpnGateNames 落地节点名列表（按 proxies 里的定义顺序传入，此处排序只影响本分组）
  * @returns {string} 带方括号的流式列表文本；非数组/空数组时返回 `["🚀 节点选择"]`
  */
 function renderLandingProxies(vpnGateNames) {
     const names = Array.isArray(vpnGateNames) ? vpnGateNames : [];
+    // 复制（map 产生新数组）后再 filter + sort：绝不原地修改调用方传入的数组
+    const sorted = names
+        .map(normalizeVpnGateName)
+        .filter((text) => text !== "")
+        .sort(compareVpnGateNames);
     const items = [JSON.stringify("🚀 节点选择")];
-    for (const name of names) {
-        const text = name === null || name === undefined ? "" : String(name);
-        if (!text) continue;
+    for (const text of sorted) {
         items.push(JSON.stringify(text));
     }
     return `[${items.join(", ")}]`;
@@ -2484,7 +2569,9 @@ function renderLandingProxies(vpnGateNames) {
  *   - __VPNGATE_PROXIES__  独占行，有落地节点则替换为节点块（其前补 1 个空行，与 WARP 节点块
  *                          的分块风格一致），无则整行删除（不留空行）；
  *   - __NODE_NAMES__       行内替换为全部 WARP 节点名（🚀 节点选择 / ⚡ 自动选择 两组各一次）；
- *   - __LANDING_PROXIES__  行内替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "JP住宅-1", ...]。
+ *   - __LANDING_PROXIES__  行内替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "AU住宅-1", "JP住宅-1", ...]；
+ *                          首项固定「🚀 节点选择」，其余节点先排序再添加
+ *                          （国家代码升序 → 住宅优先于机房 → 序号数值升序，见 compareVpnGateNames）。
  *
  * @param {string} template MIHOMO_TEMPLATE 原文
  * @param {{proxies: string, nodeNames: string[], vpnGateProxies?: string, vpnGateNames?: string[]}} data
@@ -2492,7 +2579,9 @@ function renderLandingProxies(vpnGateNames) {
  *        nodeNames: 平铺的节点名列表，注入 __NODE_NAMES__；
  *        vpnGateProxies: VPN Gate 节点块文本（首字符为 "\n"，相邻节点块之间以 1 个空行分隔），
  *                        省略/空串时删除占位行；
- *        vpnGateNames: VPN Gate 节点名列表，注入 __LANDING_PROXIES__
+ *        vpnGateNames: VPN Gate 节点名列表（按 proxies 定义顺序传入），注入 __LANDING_PROXIES__；
+ *                        渲染时先排序再添加（国家代码升序 → 住宅优先于机房 → 序号数值升序），
+ *                        首项固定为「🚀 节点选择」；传入数组不会被原地修改
  * @returns {string} 可被 mihomo 直接加载的完整 YAML
  */
 function renderMihomoConfig(template, { proxies, nodeNames, vpnGateProxies = "", vpnGateNames = [] }) {
@@ -2541,7 +2630,10 @@ function renderMihomoConfig(template, { proxies, nodeNames, vpnGateProxies = "",
  * @param {object} wg AmneziaWG 设备记录
  * @param {object} masque MASQUE 设备记录
  * @param {object[]} [vpnGateNodes] 已选点的 VPN Gate 节点数组（元素含 name 与渲染所需字段）；
- *        省略/空数组时「🏠 落地选择」只有 ["🚀 节点选择"]（不套落地），输出为 WARP 节点 + 3 个分组
+ *        省略/空数组时「🏠 落地选择」只有 ["🚀 节点选择"]（不套落地），输出为 WARP 节点 + 3 个分组；
+ *        数组顺序 = proxies: 里的落地节点定义顺序（库存 + 上游合并顺序），此处不做排序；
+ *        「🏠 落地选择」成员列表另由 renderLandingProxies 排序（国家代码升序 → 住宅优先于机房 →
+ *        序号数值升序，首项固定「🚀 节点选择」），两者顺序可以不同
  * @param {object} [endpoints] 端点配置（缺省用内置 CFG.endpoints；可为在线拉取后的合并结果）
  * @param {boolean} [includeIpv6] 是否为 IPv6 来源请求（为 true 时追加各协议 ipv6s 补充节点）
  * @returns {string} 可被 mihomo 直接加载的完整 YAML（确定性输出，无时间戳）
@@ -2755,22 +2847,26 @@ function 生成Shadowrocket订阅(wg, masque, endpoints = CFG.endpoints, include
  *   - 落地节点经载体拨出：节点块固定带 dialer-proxy（指向「🚀 节点选择」）；
  *   - 家宽 / 机房用离线先验：HostName 以 public-vpn 开头视为机房（排序靠后），其余按家宽；
  *   - 节点命名：`<国家代码>住宅-<序号>`（家宽）/ `<国家代码>机房-<序号>`（public-vpn 机房）；
- *   - 池是快照不累积：KV 成功缓存 3h，失败 / 空结果负缓存 5min；
+ *   - 池是「库存 + 最新版」两层语义：KV 里存的是上一次成功拉取的库存快照（≤24）；
+ *     每次 YAML /sub 都直读库存 + 实时请求上游：上游成功 → 先把最新版原样覆写进 KV
+ *     （不设过期，上游故障期间库存也不会丢），再把「覆盖前库存 + 最新版」按 host|port
+ *     去重合并下发；上游失败 → 不动 KV，只下发库存。
  *   - 拉取为流式读取 + 6s 超时：超时 / 读流中断时保留已完整收到的 CSV 行继续解析
- *     （上游慢响应下也能产出住宅节点），完全无可用行 / 非 2xx / 连接失败才按空池负缓存。
+ *     （上游慢响应下也能产出住宅节点）；完全无可用行 / 非 2xx / 连接失败按上游失败处理，
+ *     不覆盖 KV（避免把可用库存清成空池）。
  * 任何失败（网络、解析、KV）都不影响订阅生成：落地节点为空时「🏠 落地选择」只剩 ["🚀 节点选择"]。
  * ------------------------------------------------------------------------- */
 
 /** VPN Gate 公共 API 地址（iphone CSV 接口，第 14 列为 .ovpn 的 base64）。 */
 const VPNGATE_API_URL = "https://www.vpngate.net/api/iphone/";
-/** 单次订阅最多注入的落地节点数（与上游客户端连接候选上限一致）。 */
+/**
+ * 单次上游最多选取的落地节点数（与上游客户端连接候选上限一致）：
+ * 既是一次上游成功写入 KV 库存的节点数上限（库存就是某次上游结果的原样快照，不会累积），
+ * 也是响应侧合并前的每边上限——响应 = 库存（≤24）+ 最新版（≤24）去重后最多 48 个。
+ */
 const VPNGATE_MAX_NODES = 24;
 /** 拉取 VPN Gate API 的超时（毫秒）；超时后保留流式读取中已完整收到的 CSV 行。 */
 const VPNGATE_TIMEOUT_MS = 6000;
-/** 节点池成功结果的 KV 缓存时长（秒）。 */
-const VPNGATE_CACHE_TTL = 10800;
-/** 拉取失败 / 0 个有效节点时的负缓存时长（秒），避免每次拉订阅都打上游。 */
-const VPNGATE_FAIL_TTL = 300;
 /** 落地节点块 dialer-proxy 固定指向的分组（WARP 载体，组名带 emoji）。 */
 const VPNGATE_DIALER_PROXY = "🚀 节点选择";
 /** 落地节点命名的类别后缀：家宽（普通节点，排序靠前）与机房（public-vpn 前缀的节点）。 */
@@ -3314,42 +3410,117 @@ async function fetchVpnGateCsv() {
 }
 
 /**
- * 取 VPN Gate 落地节点池（内存缓存 → KV 缓存 → 未命中则拉取 API + 解析 + 选点 → 回写 KV）。
- * 缓存语义：
- *   - 两层缓存：KV 读经 kvJson 走模块级内存缓存（见第 3.1 节，isolate 内命中就不再发 kv.get）；
- *     本函数自己的业务 TTL 判定（有节点 3h / 空节点 5min）与 env 语义一概不变。
- *   - 命中：缓存 `{at, nodes}` 且 `Date.now() - at` 小于 TTL（有节点 3h / 空节点 5min），且节点全部通过基本校验；
- *   - 未命中：拉取 API；有节点则写 `{at, nodes}`（TTL 3h），否则写 `{at, nodes: []}`（TTL 5min）；
- *     写成功后由 kvPutJson 写穿透刷新内存缓存，同实例的下一次订阅立即看到新池。
- * 永不抛错：任何异常 / 坏数据都按「没有可用落地节点」处理，返回 []。
+ * 防御性归一：只留通过 isValidVpnGateNode 的节点，再按 `host|port` 去重（保留先出现）
+ * 与 `name` 去重（保留先出现）。上游产出的数组本来就是合法且唯一的，这里主要挡 KV 脏数据。
+ * @param {unknown} nodes 待归一的节点列表（KV 里的 nodes 可能不是数组）
+ * @returns {object[]} 归一后的新数组（不改原对象）
+ */
+function normalizeVpnGateNodes(nodes) {
+    if (!Array.isArray(nodes)) return [];
+    const seenEndpoint = new Set();
+    const seenName = new Set();
+    const out = [];
+    for (const node of nodes) {
+        if (!isValidVpnGateNode(node)) continue;
+        const endpoint = `${node.host}|${node.port}`;
+        if (seenEndpoint.has(endpoint) || seenName.has(node.name)) continue;
+        seenEndpoint.add(endpoint);
+        seenName.add(node.name);
+        out.push(node);
+    }
+    return out;
+}
+
+/**
+ * 取 KV 里的落地节点库存（覆盖前库存）。混合损坏数据只丢坏节点，不整池作废；
+ * 缺失 / nodes 非数组 / 读失败（kvJson 已吞错返回 null）→ 空库存。
+ * 库存最多取 VPNGATE_MAX_NODES 个（防止外来脏数据把响应撑到 48 个以上）。
+ * @param {object|null} cached KV 里读到的 {at, nodes}
+ * @returns {object[]} 可用库存节点数组（可能为空）
+ */
+function vpnGateStockNodes(cached) {
+    if (!cached || !Array.isArray(cached.nodes)) return [];
+    return normalizeVpnGateNodes(cached.nodes).slice(0, VPNGATE_MAX_NODES);
+}
+
+/**
+ * 把覆盖前的 KV 库存与本次上游最新版合并成响应用的落地节点列表：
+ *   - 先按顺序纳入库存节点（`host|port` 去重，同端点只留先出现的那条），位置即库存顺序；
+ *   - 再遍历最新版：端点已存在 → 在原位置用最新版节点替换（保留位置、数据取新）；
+ *     端点不存在 → 追加到末尾；
+ *   - 最后统一走 nameVpnGateNodes 重新编号（按 `国家代码|住宅/机房` 从 1 递增），
+ *     因此「库存里已有 JP住宅-1」与「最新版新端点原名也叫 JP住宅-1」不会重名。
+ * 结果只用于渲染响应（最多 48 个），绝不回写 KV（KV 里只存最新版原样 ≤24 个）。
+ * @param {object[]} stock 覆盖前库存节点（来自 vpnGateStockNodes）
+ * @param {object[]} fresh 本次上游最新版节点（来自 buildVpnGatePool，已校验）
+ * @returns {object[]} 合并去重并重新命名后的节点数组（新对象，不改入参）
+ */
+function mergeVpnGatePools(stock, fresh) {
+    const merged = [];
+    const indexOf = new Map();   // `host|port` -> merged 中的下标
+    for (const node of normalizeVpnGateNodes(stock)) {
+        const key = `${node.host}|${node.port}`;
+        if (indexOf.has(key)) continue;
+        indexOf.set(key, merged.length);
+        merged.push(node);
+    }
+    for (const node of normalizeVpnGateNodes(fresh)) {
+        const key = `${node.host}|${node.port}`;
+        const at = indexOf.get(key);
+        if (at !== undefined) {
+            merged[at] = node;   // 同端点：原位置替换为最新版数据
+            continue;
+        }
+        indexOf.set(key, merged.length);
+        merged.push(node);
+    }
+    return nameVpnGateNodes(merged);
+}
+
+/**
+ * 取 VPN Gate 落地节点（每次 YAML 订阅：读 KV 库存 + 实时请求上游，上游成功就更新库存）。
+ * 流程：
+ *   1) 并行：`kvJson(env, KV_VPNGATE)` 直读 KV 库存（该键不在内存缓存白名单，见第 3.1 节）
+ *      并只保留合法节点作为 stock；`fetchVpnGateCsv()` 拉上游 CSV（流式，失败返回 ""）；
+ *   2) `buildVpnGatePool(csv)` 解析 → 过滤 → 去重 → 排序 → 选点（≤24）→ 命名，得 fresh；
+ *   3) fresh 非空（上游成功）：**先** `kvPutJson` 把 fresh 原样写进 KV 覆盖旧库存
+ *      （不设 expirationTtl：上游故障期间库存不会过期，直到下次成功覆写；写入的是 fresh
+ *      而不是合并结果，避免 KV 越写越大），**再**返回 mergeVpnGatePools(stock, fresh)；
+ *   4) fresh 为空（上游失败）：不写 / 不删 KV，直接返回 stock（至少还有库存可用）。
+ * 永不抛错：任一步异常都退化为「只用当前已拿到的一半」（最坏返回 []）。
  * @param {object} env Worker 环境（需含 KV）
  * @returns {Promise<object[]>} 带 name 的落地节点数组（可能为空）
  */
 async function loadVPNGatePool(env) {
-    try {
-        const cached = await kvJson(env, KV_VPNGATE);
-        const now = Date.now();
-        if (cached && Array.isArray(cached.nodes)) {
-            const at = Number(cached.at) || 0;
-            const ttlMs = (cached.nodes.length ? VPNGATE_CACHE_TTL : VPNGATE_FAIL_TTL) * 1000;
-            if (at > 0 && now - at < ttlMs) {
-                if (cached.nodes.length === 0) return [];
-                if (cached.nodes.every(isValidVpnGateNode)) return cached.nodes;
-                // 缓存里的节点已损坏 → 视为未命中，继续走拉取
-            }
-        }
+    // 1) 库存与上游并行；两步各自吞错，互不拖累
+    const [cached, csv] = await Promise.all([
+        kvJson(env, KV_VPNGATE),      // 直读 KV（不在缓存白名单），失败返回 null
+        fetchVpnGateCsv(),            // 流式拉取，永远返回字符串
+    ]);
+    const stock = vpnGateStockNodes(cached);
 
-        const csv = await fetchVpnGateCsv();
-        const nodes = csv ? buildVpnGatePool(csv) : [];
-        const savedAt = Date.now();
-        if (nodes.length) {
-            await kvPutJson(env, KV_VPNGATE, { at: savedAt, nodes }, { expirationTtl: VPNGATE_CACHE_TTL });
-            return nodes;
+    let fresh = [];
+    if (csv) {
+        try {
+            fresh = normalizeVpnGateNodes(buildVpnGatePool(csv));
+        } catch {
+            fresh = [];
         }
-        await kvPutJson(env, KV_VPNGATE, { at: savedAt, nodes: [] }, { expirationTtl: VPNGATE_FAIL_TTL });
-        return [];
+    }
+
+    // 4) 上游失败：不动 KV（不覆盖、不写空池），只用库存兜底
+    if (!fresh.length) return stock;
+
+    // 3) 上游成功：先把最新版原样写入库存（不设 TTL、不写合并结果），再合并下发
+    try {
+        await kvPutJson(env, KV_VPNGATE, { at: Date.now(), nodes: fresh });
     } catch {
-        return [];
+        // kvPutJson 本身已吞错；这里再兜一层，写失败不影响本次仍然下发合并结果
+    }
+    try {
+        return mergeVpnGatePools(stock, fresh);
+    } catch {
+        return stock;
     }
 }
 
@@ -3997,14 +4168,14 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
     let body = "";
     try {
         if (shadowrocket) {
-            // 小火箭订阅不含落地节点：不请求 VPN Gate（也就不会为它写 KV 缓存），
+            // 小火箭订阅不含落地节点：不请求 VPN Gate、也不读 / 不写 vpngate:pool:v2，
             // 但同样实时拉一次 admin/ips.json 决定节点端点
             const endpoints = await resolveEndpoints(env, ua);
             body = 生成Shadowrocket订阅(wg, masque, endpoints, includeIpv6);
         } else {
-            // YAML 订阅：并行取 VPN Gate 落地节点池与在线端点配置。
-            // 两者都永不抛错：loadVPNGatePool 失败 / 空结果时落地节点数组为空（「🏠 落地选择」只剩
-            // ["🚀 节点选择"]）；resolveEndpoints 失败时回退内置 CFG.endpoints。订阅照常 200。
+            // YAML 订阅：并行取 VPN Gate 落地节点（库存 + 上游最新版合并）与在线端点配置。
+            // 两者都永不抛错：落地节点为空时「🏠 落地选择」只剩 ["🚀 节点选择"]；
+            // resolveEndpoints 失败时回退内置 CFG.endpoints。订阅照常 200。
             const [vpnGateNodes, endpoints] = await Promise.all([
                 loadVPNGatePool(env),
                 resolveEndpoints(env, ua),
