@@ -295,7 +295,7 @@ YAML 订阅在生成时同步取一份 VPN Gate 的公共中继列表，渲染�
 - **降级**：拉取 / 解析 / KV 读写任何一步失败都不会让订阅失败——响应仍是 200 的正常 YAML；上游失败时用库存兜底，
   库存也没有（首次部署且上游不可达）时落地分组里只剩 `🚀 节点选择`。
 - **KV 额度**：因为每次 YAML 订阅都要读真实库存并可能覆写，`vpngate:pool:v2` 每请求 1 次 get、上游成功时再 1 次 put
-  （这是「上游失败仍有库存」的代价；WARP 凭证与订阅 token 仍走 KV 内存缓存）。
+  （这是「上游失败仍有库存」的代价；WARP 凭证仍走 KV 内存缓存，订阅 token 每次直读 KV）。
 - **仅 YAML**：小火箭订阅分支不请求 VPN Gate，也不读取 / 不写入 `vpngate:pool:v2`，也不含落地节点。
 - **链路**：落地节点的 `dialer-proxy` 指向「🚀 节点选择」，所以选中某个落地节点后是
   「🚀 节点选择（WARP 载体）→ VPN Gate OpenVPN 出口」两跳；「🏠 落地选择」保持默认首项 `🚀 节点选择` 时不套落地。
@@ -343,6 +343,9 @@ token = md5(md5(ADMIN + host + UA) + String(Date.now()))   // 32 位小写 hex
 ```
 
 所以 `/sub?token=...` 不需要 Cookie，可以喂给任意客户端；重置后旧链接立即 404。
+`auth:subToken` 不走 KV 内存缓存：`/api/status`、`/api/subtoken`、`/sub` 每次都直读 KV，
+所以重置后旧 token 不会被其他 isolate 的 300s 内存缓存继续接受（KV 自身跨节点传播仍由
+Cloudflare 最终一致机制决定，通常很快）。
 
 ### KV 键名
 
@@ -350,7 +353,7 @@ token = md5(md5(ADMIN + host + UA) + String(Date.now()))   // 32 位小写 hex
 | --- | --- | --- |
 | `warp:wg:v1` | JSON | AmneziaWG 设备凭证（含私钥） |
 | `warp:masque:v1` | JSON | MASQUE 设备凭证（含私钥） |
-| `auth:subToken` | `{token, ts}` | 订阅 token |
+| `auth:subToken` | `{token, ts}` | 订阅 token；每次直读 KV，不进内存缓存（`/api/status`、`/api/subtoken`、`/sub` 各 1 次 get），重置后旧 token 立即失效，不受 300s isolate 缓存影响 |
 | `auth:fail:<IP>`（已废弃） | — | 旧版本的登录失败计数键，现已不再读 / 写 / 删；计数改为 isolate 级纯内存（按 IP、10 分钟滑动窗口、容量上限 4096 条） |
 | `vpngate:pool:v2` | `{at, nodes}` | VPN Gate 落地节点库存（`nodes` ≤24 个，不设过期）：每次 YAML `/sub` 先读它；上游成功则先原样覆写为最新版，再与覆盖前库存合并下发（响应最多 48 个）；上游失败保留原值，只用库存兜底 |
 

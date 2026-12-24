@@ -6,7 +6,8 @@
  *   2. 鉴权不落库明文密码：会话标记 = md5(ADMIN + host + ua)，
  *      登录时用常数时间比较 md5(输入密码 + host + ua)，命中即下发 HttpOnly Cookie。
  *   3. 订阅 token 与管理员会话标记解耦：/sub?token=... 只要 token 对就出配置，
- *      因此 token 可以单独重置（旧链接立即失效）。
+ *      因此 token 可以单独重置（旧链接立即失效）。token 记录 auth:subToken 每次直读 KV、
+ *      不进 KV 内存缓存，所以重置后其它 isolate 不会继续按旧值放行（见第 3.1 节）。
  *   4. 注册 WARP 凭证：每次随机打乱注册入口的尝试顺序，
  *      先试第一个入口，失败就换另一个；入口内部再走版本降级链，全程 fetch 直连。
  *      入口地址属内部实现细节，任何错误文案、注释与日志都不得暴露。
@@ -17,7 +18,9 @@
  *   ADMIN_RAW_BASE   可选，管理页静态资源源地址
  *   KV_CACHE_TTL     可选，KV 内存缓存 TTL（单位：秒，默认 300 即 5 分钟，上限同样为 300）；
  *                    配置值超出上限会被截断为 300 秒；0 或负数关闭缓存，非法值回退默认，
- *                    读写全部直连 KV（见第 3.1 节）
+ *                    读写全部直连 KV（见第 3.1 节）。缓存只覆盖 WARP 凭证
+ *                    （warp:wg:v1 / warp:masque:v1）；订阅 token（auth:subToken）与
+ *                    VPN Gate 库存（vpngate:pool:v2）任何情况下都直读 KV
  *
  * 路由
  *   GET  /                    登录页（反代 raw，失败回退内置页）
@@ -74,6 +77,7 @@ const EDGE_PUBLIC_KEY_FALLBACK =
 const KV_WG = "warp:wg:v1";
 const KV_MASQUE = "warp:masque:v1";
 const KV_SUB_TOKEN = "auth:subToken";
+// 订阅 token 记录 {token, ts}：故意不进 KV 内存缓存，每次直读（重置后旧 token 立刻失效，见第 3.1 节）。
 // 注：登录失败计数不再落 KV，改为 isolate 级内存 Map（第 11.1 节 LOGIN_FAIL_STORE）。
 // 旧版本曾写入的登录失败计数 KV 键已废弃，本版本对它不再有任何读 / 写 / 删操作。
 // VPN Gate 落地节点库存快照：{at, nodes}（详见第 8.2 节）。每次 YAML /sub 先直读它，
@@ -222,35 +226,47 @@ function safeEqual(a, b) {
 
 /* ------------------------- 3.1 KV 内存缓存层 -------------------------
  *
- * 背景：KV 的每日读额度很紧（免费额度一天 10 万次读）。管理面板打开一轮会读 6 次
- * （/api/status 3 次、/api/keys 2 次、/api/subtoken 1 次），每次 /sub 拉订阅要读 3 次
- * （订阅 token、warp:wg:v1、warp:masque:v1；VPN Gate 库存键 vpngate:pool:v2 故意不进本缓存）。
- * 模板被大量拉取时额度先被读请求耗尽。因此在这里建一层模块级内存缓存，把热路径的 KV 读降到
- * 「每个 isolate 生命周期内基本每类数据各一次」。
+ * 背景：KV 的每日读额度很紧（免费额度一天 10 万次读）。管理面板打开一轮（/api/status、
+ * /api/keys、/api/subtoken）与每次 /sub 拉订阅都要读凭证类键（warp:wg:v1、warp:masque:v1
+ * 各 1 次），模板被大量拉取时额度先被读请求耗尽。因此在这里建一层模块级内存缓存，把热路径
+ * 的凭证类 KV 读降到「每个 isolate 生命周期内基本每类数据各一次」。
+ *
+ * 故意不进本缓存、每次直读 KV 的键（每请求各 1 次 get，不受 TTL 影响）：
+ *   - auth:subToken（订阅 token 记录）：/api/status、/api/subtoken、/sub 每次都直读。
+ *     重置链接必须跨 isolate 尽快生效——缓存 300s 会让别的实例继续接受旧 token。
+ *   - vpngate:pool:v2（VPN Gate 落地节点库存）：每次 YAML /sub 都要读真实库存并在上游
+ *     成功后立刻覆写（详见下文「不进白名单的键」）。
+ *   - 登录失败计数：根本不在 KV 里，是 isolate 级纯内存 Map（见第 11.1 节）。
  *
  * 设计
  *   - 隔离：缓存以 env.KV 绑定对象为键（WeakMap）。不同绑定 / 不同测试 mock 之间绝不串
  *     数据；绑定对象本身被回收时整份缓存随之消失。
- *   - 内容：KV 里存的解析后的 JSON 对象（wg / masque / 订阅 token 记录）。
- *     命中时不再调用 env.KV.get。
+ *   - 内容：KV 里存的解析后的 JSON 对象，只有 WARP 凭证两个键——warp:wg:v1（AmneziaWG）
+ *     与 warp:masque:v1（MASQUE）。命中时不再调用 env.KV.get。
  *   - TTL：默认 KV_CACHE_TTL_MS（300s，即 5 分钟），可用环境变量 env.KV_CACHE_TTL（单位：秒）
  *     覆盖；非法值回退默认，0 或负数彻底关闭缓存（全部读写直连 KV，行为与改动前等价）。
  *     默认值与硬上限相同（KV_CACHE_TTL_MAX_MS = 300s）：配置值超过上限一律截断为 300s，
- *     无法把缓存 TTL 调到 5 分钟以上。TTL 是跨 isolate 的最终一致上限：别的实例重置 token
- *     或重新初始化后，本实例最多在一个 TTL 内仍按旧值服务。过期后惰性回源。
- *   - 写穿透：kvPutJson 成功写入后立刻刷新缓存（expireAt = now + TTL）。重新初始化、
- *     重置订阅 token、首次生成 token、VPN Gate 库存回写之后，同实例下一次读一定是最新值
- *     （VPN Gate 库存键不在白名单，写后由下一次直读 KV 拿到新值）。
+ *     无法把缓存 TTL 调到 5 分钟以上。TTL 是凭证缓存的跨 isolate 最终一致上限：别的实例
+ *     重新初始化覆盖 wg / masque 凭证后，本实例最多在一个 TTL 内仍按旧值服务
+ *     （订阅 token 重置不走缓存，改完直读即刻生效，见上）。过期后惰性回源。
+ *   - 写穿透：kvPutJson 成功写入后立刻刷新缓存（expireAt = now + TTL）。注册 / 重新初始化
+ *     写入 wg、masque 凭证之后，同实例下一次读一定是最新值。写 auth:subToken、
+ *     vpngate:pool:v2 不在白名单，没有写穿透可言：后续读一律直读 KV，天然拿到刚写入的新值。
  *   - 并发去重：同一 key 同一时刻只发一次 env.KV.get，并发调用方共享同一个 in-flight
  *     Promise；Promise 结束（成功或失败）立即摘掉记录，临时失败不会被固化。
  *   - 失败不缓存：KV 返回空 / JSON 损坏时只去重不写缓存，避免初始化完成后长期读到空值。
  *   - 对象防污染：缓存本体只在内部持有，进出都做一次浅拷贝（cloneKvCachedValue），调用方
  *     原地改对象不会污染缓存；嵌套结构（元素对象，以及带 nodes 数组时只额外复制一层数组）
  *     按只读约定共享。
- *   - 不进白名单的键：vpngate:pool:v2（VPN Gate 落地节点库存）故意不在 KV_CACHE_KEYS 里。
- *     每次 YAML /sub 都要读「真实库存」：上游成功要立即用最新版覆写它，上游失败则要靠它兜底，
- *     一旦被 isolate 内存缓存 5 分钟，同实例会拿旧库存覆盖新写的池 / 看不到别处写入的库存。
- *     因此该键的 kvJson / kvPutJson 一律直连 KV（每请求 1 次 get、上游成功时 1 次 put）。
+ *   - 不进白名单的键（一律直连 KV）有两类：
+ *     1) auth:subToken：订阅 token 的安全撤销语义要求「重置即生效」。本缓存是 isolate 级、
+ *        默认 5 分钟，一旦缓存它，别处 /api/subtoken/reset 之后本实例仍会用旧 token 放行
+ *        /sub 最长 300s。因此 readSubTokenRecord / readSubToken 显式走 kvReadJsonDirect，
+ *        每请求 1 次 get（/api/status、/api/subtoken、/sub 各 1 次）。
+ *     2) vpngate:pool:v2（VPN Gate 落地节点库存）：每次 YAML /sub 都要读「真实库存」——
+ *        上游成功要立即用最新版覆写它，上游失败要靠它兜底；一旦被 isolate 内存缓存 5 分钟，
+ *        同实例会拿旧库存覆盖新写的池 / 看不到别处写入的库存。因此该键的 kvJson / kvPutJson
+ *        一律直连 KV（每请求 1 次 get、上游成功时 1 次 put）。
  *   - 安全状态不进本缓存：登录防爆破计数早已不落 KV，现在是 isolate 级纯内存 Map
  *     （LOGIN_FAIL_STORE，按 IP 计数、10 分钟滑动 TTL、带容量上限，详见第 11.1 节），
  *     全程不读不写 KV，也不经过本缓存层。其语义是「单 isolate 尽力限流」：跨 isolate
@@ -261,11 +277,12 @@ function safeEqual(a, b) {
  * ------------------------------------------------------------------------- */
 
 /**
- * 走内存缓存的 KV 键白名单（安全状态与 VPN Gate 库存不在其中；登录失败计数根本不落 KV）。
- * 注：KV_VPNGATE 故意不在这里——每次 YAML /sub 都要直读真实库存并可能立刻覆写，见第 3.1 节。
+ * 走内存缓存的 KV 键白名单：仅 WARP 凭证（warp:wg:v1 / warp:masque:v1）。
+ * 订阅 token（auth:subToken）、VPN Gate 库存（vpngate:pool:v2）与安全状态都不在其中，
+ * 登录失败计数根本不落 KV——理由见第 3.1 节。
  */
-const KV_CACHE_KEYS = new Set([KV_WG, KV_MASQUE, KV_SUB_TOKEN]);
-/** 默认缓存 TTL（毫秒，5 分钟）：也是默认值与上限，同时是跨 isolate 最终一致的最大延迟。 */
+const KV_CACHE_KEYS = new Set([KV_WG, KV_MASQUE]);
+/** 默认缓存 TTL（毫秒，5 分钟）：也是默认值与上限，同时是凭证缓存的跨 isolate 最终一致最大延迟。 */
 const KV_CACHE_TTL_MS = 300000;
 /** 缓存 TTL 硬上限（毫秒，5 分钟）：env.KV_CACHE_TTL 超过它时一律截断到该值。 */
 const KV_CACHE_TTL_MAX_MS = 300000;
@@ -368,7 +385,7 @@ async function kvReadJsonDirect(env, key) {
 /**
  * 读 KV JSON（内存缓存 + 并发去重）。命中未过期直接返回副本，不发 kv.get；
  * 未命中时同一 key 只发一次 kv.get，并发调用方共享同一个 Promise。
- * KV 抛错时向上抛（与改动前 readSubTokenRecord / readSubToken 的语义一致，
+ * KV 抛错时向上抛（与 readSubTokenRecord / readSubToken 的直读语义一致，
  * 需要吞掉错误的调用方自己 try/catch，见 kvJson）。
  * @param {object} env Worker 环境
  * @param {string} key KV 键
@@ -451,7 +468,7 @@ function clearKvCache(kv, key) {
 }
 
 /**
- * 读 KV JSON（走内存缓存，见第 3.1 节；不在白名单的键如 vpngate:pool:v2 直连 KV）。
+ * 读 KV JSON（走内存缓存，见第 3.1 节；不在白名单的键如 auth:subToken、vpngate:pool:v2 直连 KV）。
  * 缺失 / 值损坏 / KV 抛错一律返回 null。
  * @param {object} env Worker 环境
  * @param {string} key KV 键
@@ -466,7 +483,8 @@ async function kvJson(env, key) {
 }
 
 /**
- * 写 KV JSON；写成功后写穿透刷新内存缓存（见第 3.1 节；不在白名单的键不写缓存）。
+ * 写 KV JSON；写成功后写穿透刷新内存缓存（见第 3.1 节；不在白名单的键如 auth:subToken、
+ * vpngate:pool:v2 不写缓存）。
  * @param {object} env Worker 环境
  * @param {string} key KV 键
  * @param {object} value 待写入对象
@@ -578,9 +596,17 @@ function uniqueSubToken(env, host, ua, previous) {
     return { token, ts };
 }
 
-/** 读取订阅 token 记录（含时间戳）；缺失或损坏时返回 { token: "", ts: 0 }。 */
+/**
+ * 读取订阅 token 记录（含时间戳）；缺失或损坏时返回 { token: "", ts: 0 }。
+ *
+ * 显式直读 KV（kvReadJsonDirect），不经过任何内存缓存 / in-flight 缓存：
+ * 重置链接必须跨 isolate 尽快生效，仅缓存 300s 会让别的实例继续放行旧 token。
+ * env.KV.get 抛错则向上抛（由路由顶层 catch 统一转成 500 内部错误，与改动前一致）。
+ * @param {object} env Worker 环境
+ * @returns {Promise<{token: string, ts: number}>}
+ */
 async function readSubTokenRecord(env) {
-    const obj = await kvGetJsonCached(env, KV_SUB_TOKEN);
+    const obj = await kvReadJsonDirect(env, KV_SUB_TOKEN);
     if (!obj) return { token: "", ts: 0 };
     const token = typeof obj.token === "string" ? obj.token : "";
     const ts = Number.isFinite(obj.ts) ? obj.ts : 0;
@@ -596,8 +622,16 @@ async function ensureSubToken(env, host, ua) {
     return next.token;
 }
 
+/**
+ * 读取订阅 token 明文（/sub 鉴权用）；缺失 / 损坏返回空串。
+ *
+ * 同 readSubTokenRecord：显式直读 KV，不走 KV 内存缓存——重置后旧 token 必须立刻失效，
+ * 不能被本 isolate 的 300s 缓存继续接受。env.KV.get 抛错向上抛（顶层 catch 转 500）。
+ * @param {object} env Worker 环境
+ * @returns {Promise<string>}
+ */
 async function readSubToken(env) {
-    const obj = await kvGetJsonCached(env, KV_SUB_TOKEN);
+    const obj = await kvReadJsonDirect(env, KV_SUB_TOKEN);
     if (!obj) return "";
     return typeof obj.token === "string" ? obj.token : "";
 }
@@ -4100,6 +4134,8 @@ async function handleSubToken(env, url, host, ua) {
 
 async function handleSubTokenReset(env, url, host, ua) {
     // 先取当前记录，确保新 token 与旧值不同（同一毫秒内连续重置也成立）
+    // readSubTokenRecord 直读 KV（token 不在内存缓存白名单），这里的 kvPutJson 也不需要
+    // 失效任何缓存：别的 isolate 下一次 /sub 直读 KV 就会拿到新 token，旧 token 立刻失效。
     const previous = await readSubTokenRecord(env);
     const next = uniqueSubToken(env, host, ua, previous);
     await kvPutJson(env, KV_SUB_TOKEN, next);
@@ -4156,6 +4192,7 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
     if (!url.searchParams.has("token")) return subNotFound();
     const token = url.searchParams.get("token") || "";
     if (!token) return subNotFound();
+    // 直读 KV 取当前 token（不走内存缓存）：重置后旧链接立刻 404，不受 300s 缓存影响
     const stored = await readSubToken(env);
     if (!stored || !safeEqual(token, stored)) return subNotFound();
 
