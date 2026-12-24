@@ -264,7 +264,8 @@ YAML 订阅在生成时同步取一份 VPN Gate 的公共中继列表，渲染�
 （`.ovpn` 里的 `ca` / `cert` / `key` 全部内联，所以不需要额外进程或 sidecar），放进「🏠 落地选择」分组：
 
 - **来源**：`https://www.vpngate.net/api/iphone/` 的 CSV（第 14 列是整份 `.ovpn` 的 base64），请求带
-  `User-Agent: Warp.yaml`，**6 秒超时**，只认 2xx 响应；CSV 最多解析 600 行。
+  `User-Agent: Warp.yaml`，**6 秒超时**，只认 2xx 响应；**流式读取**响应体，超时 / 读取中断时保留已完整收到的
+  CSV 行继续解析（丢弃末尾半行），避免上游慢响应时住宅落地节点整池消失；CSV 最多解析 600 行。
 - **解析与过滤**：解 base64 → 解析 `.ovpn`（行级指令 + 内联块 `ca/cert/key/tls-auth/tls-crypt/tls-crypt-v2`）。
   只保留 **TCP**（`proto` 归一：`tcp` / `tcp-client` / `tcp4` / `tcp6` 按 TCP；`udp` / `udp4` / `udp6` 直接丢弃；
   未知或缺失按 TCP）且 **`ca` / `cert` / `key` 三个内联块齐全** 的节点；`remote` 的第一条为落地地址
@@ -372,7 +373,8 @@ token = md5(md5(ADMIN + host + UA) + String(Date.now()))   // 32 位小写 hex
 7. **家宽 / 机房只是按 `HostName` 做的离线先验**：`HostName` 以 `public-vpn` 开头判为机房（排序靠后），
    其余按家宽（排序靠前）。没有做 IP 画像交叉验证，也不排除机房节点，只影响排序。
 8. **落地节点依赖 VPN Gate 公共 API**（`www.vpngate.net`），它的可用性、限流与字段变更不受本项目控制；
-   请求超时 6 秒，失败会做 5 分钟负缓存，避免每次拉订阅都卡在超时上。
+   流式读取，请求超时 6 秒，超时会保留已完整收到的行继续解析（避免慢响应时住宅落地节点整池消失）；
+   仍无可用节点时做 5 分钟负缓存，避免每次拉订阅都卡在超时上。
 9. **FlClash 0.9.6+（Concord 内核）暂不兼容落地节点**。VPN Gate 发的是 **X.509 v1** 客户端证书，
    Concord 的 TLS 路径会报 `UnsupportedCertVersion` 并把全部落地节点 set aside，
    表现就是落地分组里只剩 `🚀 节点选择`——这属于内核兼容性问题，**不是订阅本身有问题**

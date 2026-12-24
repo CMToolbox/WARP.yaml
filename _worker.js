@@ -2755,7 +2755,9 @@ function 生成Shadowrocket订阅(wg, masque, endpoints = CFG.endpoints, include
  *   - 落地节点经载体拨出：节点块固定带 dialer-proxy（指向「🚀 节点选择」）；
  *   - 家宽 / 机房用离线先验：HostName 以 public-vpn 开头视为机房（排序靠后），其余按家宽；
  *   - 节点命名：`<国家代码>住宅-<序号>`（家宽）/ `<国家代码>机房-<序号>`（public-vpn 机房）；
- *   - 池是快照不累积：KV 成功缓存 3h，失败 / 空结果负缓存 5min。
+ *   - 池是快照不累积：KV 成功缓存 3h，失败 / 空结果负缓存 5min；
+ *   - 拉取为流式读取 + 6s 超时：超时 / 读流中断时保留已完整收到的 CSV 行继续解析
+ *     （上游慢响应下也能产出住宅节点），完全无可用行 / 非 2xx / 连接失败才按空池负缓存。
  * 任何失败（网络、解析、KV）都不影响订阅生成：落地节点为空时「🏠 落地选择」只剩 ["🚀 节点选择"]。
  * ------------------------------------------------------------------------- */
 
@@ -2763,7 +2765,7 @@ function 生成Shadowrocket订阅(wg, masque, endpoints = CFG.endpoints, include
 const VPNGATE_API_URL = "https://www.vpngate.net/api/iphone/";
 /** 单次订阅最多注入的落地节点数（与上游客户端连接候选上限一致）。 */
 const VPNGATE_MAX_NODES = 24;
-/** 拉取 VPN Gate API 的超时（毫秒）。 */
+/** 拉取 VPN Gate API 的超时（毫秒）；超时后保留流式读取中已完整收到的 CSV 行。 */
 const VPNGATE_TIMEOUT_MS = 6000;
 /** 节点池成功结果的 KV 缓存时长（秒）。 */
 const VPNGATE_CACHE_TTL = 10800;
@@ -3263,8 +3265,13 @@ function renderVpnGateProxy(node) {
 
 /**
  * 拉取 VPN Gate API 的 CSV 正文（6s 超时，仅 2xx 视为成功）。
- * 任何失败（超时 / 网络异常 / 非 2xx）都返回空串，不抛错。
- * @returns {Promise<string>} CSV 正文，或空串
+ * 流式读取响应体并逐块累积成文本：
+ *   - 正常读完：返回完整 CSV 正文（与 res.text() 等价）；
+ *   - 超时 / 读流中断（含 AbortError）：不丢弃已收到的数据，截到最后一个换行符为止
+ *     （丢弃末尾可能不完整的半行）后返回，使慢响应下仍能解析出住宅落地节点；
+ *   - 未收到任何完整行、非 2xx、连接失败等：返回空串。
+ * 不抛错。
+ * @returns {Promise<string>} CSV 正文 / 已完整收到的行，或空串
  */
 async function fetchVpnGateCsv() {
     const controller = new AbortController();
@@ -3278,7 +3285,27 @@ async function fetchVpnGateCsv() {
             signal: controller.signal,
         });
         if (!res || !res.ok) return "";
-        return await res.text();
+        // 无流式能力的环境（无 body / getReader）回退到一次性读取
+        const reader = res.body && typeof res.body.getReader === "function" ? res.body.getReader() : null;
+        if (!reader) return await res.text();
+
+        const decoder = new TextDecoder();
+        let text = "";
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value) text += decoder.decode(value, { stream: true });
+            }
+            // 流正常结束：flush 解码器残留字节，返回完整正文
+            text += decoder.decode();
+            return text;
+        } catch {
+            // 超时 / 读取中断：保留已完整收到的行（截到最后一个换行符，丢弃半行）
+            try { Promise.resolve(reader.cancel()).catch(() => { /* 忽略 */ }); } catch { /* 忽略 */ }
+            const cut = text.lastIndexOf("\n");
+            return cut >= 0 ? text.slice(0, cut) : "";
+        }
     } catch {
         return "";
     } finally {
