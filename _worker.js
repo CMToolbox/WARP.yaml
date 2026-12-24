@@ -15,10 +15,13 @@
  *   ADMIN            必需，管理员密码明文（一切鉴权的根基）
  *   KV               必需，KV 命名空间
  *   ADMIN_RAW_BASE   可选，管理页静态资源源地址
+ *   KV_CACHE_TTL     可选，KV 内存缓存 TTL（单位：秒，默认 300 即 5 分钟，上限同样为 300）；
+ *                    配置值超出上限会被截断为 300 秒；0 或负数关闭缓存，非法值回退默认，
+ *                    读写全部直连 KV（见第 3.1 节）
  *
  * 路由
  *   GET  /                    登录页（反代 raw，失败回退内置页）
- *   POST /api/login           登录
+ *   POST /api/login           登录（失败计数为 isolate 级纯内存，不读不写 KV，见第 11.1 节）
  *   POST /api/logout          退出
  *   GET  /api/status          面板状态（自动创建订阅 token）
  *   GET  /api/subtoken        取当前订阅 token（明文）
@@ -71,15 +74,17 @@ const EDGE_PUBLIC_KEY_FALLBACK =
 const KV_WG = "warp:wg:v1";
 const KV_MASQUE = "warp:masque:v1";
 const KV_SUB_TOKEN = "auth:subToken";
-const KV_AUTH_FAIL = "auth:fail:";
+// 注：登录失败计数不再落 KV，改为 isolate 级内存 Map（第 11.1 节 LOGIN_FAIL_STORE）。
+// 旧版本曾写入的登录失败计数 KV 键已废弃，本版本对它不再有任何读 / 写 / 删操作。
 // VPN Gate 落地节点池快照：{at, nodes}（详见第 8.2 节）
 // v2：节点命名改为「<CC>住宅/机房-<n>」，旧 key（VPNGate-CC-n 命名）不再读取
 const KV_VPNGATE = "vpngate:pool:v2";
 
 const COOKIE_NAME = "warp_auth";
 const COOKIE_MAX_AGE = 2592000;          // 30 天
-const LOGIN_FAIL_LIMIT = 10;             // 同一 IP 连续失败上限
-const LOGIN_FAIL_TTL = 600;              // 失败计数窗口（秒）
+const LOGIN_FAIL_LIMIT = 5;              // 同一 IP 连续失败上限（isolate 级内存计数，见第 11.1 节）
+const LOGIN_FAIL_TTL = 600;              // 失败计数窗口（秒，滑动：每次失败后重算 expireAt）
+const LOGIN_FAIL_STORE_MAX = 4096;       // 内存计数条目上限，防伪造 CF-Connecting-IP 打爆内存
 
 const JSON_HEADERS = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 const TEXT_HEADERS = { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" };
@@ -214,10 +219,135 @@ function safeEqual(a, b) {
     return diff === 0;
 }
 
-async function kvJson(env, key) {
+/* ------------------------- 3.1 KV 内存缓存层 -------------------------
+ *
+ * 背景：KV 的每日读额度很紧（免费额度一天 10 万次读）。管理面板打开一轮会读 6 次
+ * （/api/status 3 次、/api/keys 2 次、/api/subtoken 1 次），每次 /sub 拉订阅要读 4 次
+ * （订阅 token、warp:wg:v1、warp:masque:v1、vpngate:pool:v2）。模板被大量拉取时额度
+ * 先被读请求耗尽。因此在这里建一层模块级内存缓存，把热路径的 KV 读降到
+ * 「每个 isolate 生命周期内基本每类数据各一次」。
+ *
+ * 设计
+ *   - 隔离：缓存以 env.KV 绑定对象为键（WeakMap）。不同绑定 / 不同测试 mock 之间绝不串
+ *     数据；绑定对象本身被回收时整份缓存随之消失。
+ *   - 内容：KV 里存的解析后的 JSON 对象（wg / masque / 订阅 token 记录 / vpngate 池）。
+ *     命中时不再调用 env.KV.get。
+ *   - TTL：默认 KV_CACHE_TTL_MS（300s，即 5 分钟），可用环境变量 env.KV_CACHE_TTL（单位：秒）
+ *     覆盖；非法值回退默认，0 或负数彻底关闭缓存（全部读写直连 KV，行为与改动前等价）。
+ *     默认值与硬上限相同（KV_CACHE_TTL_MAX_MS = 300s）：配置值超过上限一律截断为 300s，
+ *     无法把缓存 TTL 调到 5 分钟以上。TTL 是跨 isolate 的最终一致上限：别的实例重置 token
+ *     或重新初始化后，本实例最多在一个 TTL 内仍按旧值服务。过期后惰性回源。
+ *   - 写穿透：kvPutJson 成功写入后立刻刷新缓存（expireAt = now + TTL）。重新初始化、
+ *     重置订阅 token、首次生成 token、VPN Gate 池回写之后，同实例下一次读一定是最新值。
+ *   - 并发去重：同一 key 同一时刻只发一次 env.KV.get，并发调用方共享同一个 in-flight
+ *     Promise；Promise 结束（成功或失败）立即摘掉记录，临时失败不会被固化。
+ *   - 失败不缓存：KV 返回空 / JSON 损坏时只去重不写缓存，避免初始化完成后长期读到空值。
+ *   - 对象防污染：缓存本体只在内部持有，进出都做一次浅拷贝（cloneKvCachedValue），调用方
+ *     原地改对象不会污染缓存；嵌套结构（如 vpngate nodes 数组里的节点对象）按只读约定共享。
+ *   - 安全状态不进本缓存：登录防爆破计数早已不落 KV，现在是 isolate 级纯内存 Map
+ *     （LOGIN_FAIL_STORE，按 IP 计数、10 分钟滑动 TTL、带容量上限，详见第 11.1 节），
+ *     全程不读不写 KV，也不经过本缓存层。其语义是「单 isolate 尽力限流」：跨 isolate
+ *     不同步、实例重启后计数重置；安全底线仍然是足够强的 ADMIN 密码。
+ *
+ * 为什么不用 wrangler.toml 声明 KV_CACHE_TTL：wrangler.toml 已开 keep_vars = true，
+ * 在 Cloudflare 面板（Workers / Pages 的环境变量）里直接加这个变量即可，无需改配置。
+ * ------------------------------------------------------------------------- */
+
+/** 走内存缓存的 KV 键白名单（安全状态不在其中；登录失败计数根本不落 KV）。 */
+const KV_CACHE_KEYS = new Set([KV_WG, KV_MASQUE, KV_SUB_TOKEN, KV_VPNGATE]);
+/** 默认缓存 TTL（毫秒，5 分钟）：也是默认值与上限，同时是跨 isolate 最终一致的最大延迟。 */
+const KV_CACHE_TTL_MS = 300000;
+/** 缓存 TTL 硬上限（毫秒，5 分钟）：env.KV_CACHE_TTL 超过它时一律截断到该值。 */
+const KV_CACHE_TTL_MAX_MS = 300000;
+
+/**
+ * env.KV 对象 -> { map: Map<key, {value, expireAt}>, version: number }。
+ * version 在写穿透与 clearKvCache 时递增：正在进行的读只要发现版本变了就不回写缓存，
+ * 避免「读旧值」的并发请求把刚写入的新值盖回去。
+ */
+const KV_CACHE_STORE = new WeakMap();
+/** env.KV 对象 -> Map<key, Promise>：同一 key 的并发读共享一个 in-flight Promise。 */
+const KV_CACHE_INFLIGHT = new WeakMap();
+
+/** 能否作为 WeakMap 键（正常是 KV 命名空间绑定对象，测试里可能是普通对象）。 */
+function isKvCacheHost(v) {
+    return !!v && (typeof v === "object" || typeof v === "function");
+}
+
+/**
+ * 解析缓存 TTL（毫秒）。env.KV_CACHE_TTL 单位为秒；缺失 / 非法值回退默认（300s）；
+ * 0 或负数返回 0 表示关闭缓存；正值超过上限（300s）时截断为 KV_CACHE_TTL_MAX_MS。
+ * 例：60 → 60000，300 → 300000，600 → 300000（截断），0.05 → 50，0 / -1 → 0。
+ * @param {object|null|undefined} env Worker 环境
+ * @returns {number} 毫秒；返回 0 表示缓存关闭，最大不超过 KV_CACHE_TTL_MAX_MS
+ */
+function kvCacheTtlMs(env) {
+    const raw = env ? env.KV_CACHE_TTL : undefined;
+    if (typeof raw === "number") {
+        if (!Number.isFinite(raw)) return KV_CACHE_TTL_MS;
+        return raw > 0 ? Math.min(raw * 1000, KV_CACHE_TTL_MAX_MS) : 0;
+    }
+    if (typeof raw === "string") {
+        const s = raw.trim();
+        if (!s) return KV_CACHE_TTL_MS;
+        const n = Number(s);
+        if (!Number.isFinite(n)) return KV_CACHE_TTL_MS;
+        return n > 0 ? Math.min(n * 1000, KV_CACHE_TTL_MAX_MS) : 0;
+    }
+    // undefined / null / 布尔等其它类型：按未配置处理
+    return KV_CACHE_TTL_MS;
+}
+
+/** 该 key 是否在缓存白名单内。 */
+function isKvCacheKey(key) {
+    return KV_CACHE_KEYS.has(String(key));
+}
+
+/** 取（或懒建）某个 KV 绑定上的缓存容器。 */
+function kvCacheHolder(kv) {
+    let holder = KV_CACHE_STORE.get(kv);
+    if (!holder) {
+        holder = { map: new Map(), version: 0 };
+        KV_CACHE_STORE.set(kv, holder);
+    }
+    return holder;
+}
+
+/** 取（或懒建）某个 KV 绑定上的 in-flight 去重表。 */
+function kvInflightOf(kv) {
+    let table = KV_CACHE_INFLIGHT.get(kv);
+    if (!table) {
+        table = new Map();
+        KV_CACHE_INFLIGHT.set(kv, table);
+    }
+    return table;
+}
+
+/**
+ * 缓存值浅拷贝：返回副本而不是缓存本体，防止调用方原地改对象污染缓存。
+ * vpngate 池额外复制一层 nodes 数组（元素对象按只读约定共享）。
+ * @param {object|null} value 缓存中的对象
+ * @returns {object|null} 浅拷贝
+ */
+function cloneKvCachedValue(value) {
+    if (!value || typeof value !== "object") return value;
+    if (Array.isArray(value)) return value.slice();
+    const copy = { ...value };
+    if (Array.isArray(copy.nodes)) copy.nodes = copy.nodes.slice();
+    return copy;
+}
+
+/**
+ * 直读 KV 并解析 JSON（不走缓存的唯一实现；env.KV.get 抛错则向上抛）。
+ * 空值 / 非对象 / JSON 损坏统一返回 null。
+ * @param {object} env Worker 环境
+ * @param {string} key KV 键
+ * @returns {Promise<object|null>}
+ */
+async function kvReadJsonDirect(env, key) {
+    const raw = await env.KV.get(key);
+    if (!raw) return null;
     try {
-        const raw = await env.KV.get(key);
-        if (!raw) return null;
         const obj = JSON.parse(raw);
         return obj && typeof obj === "object" ? obj : null;
     } catch {
@@ -225,13 +355,121 @@ async function kvJson(env, key) {
     }
 }
 
+/**
+ * 读 KV JSON（内存缓存 + 并发去重）。命中未过期直接返回副本，不发 kv.get；
+ * 未命中时同一 key 只发一次 kv.get，并发调用方共享同一个 Promise。
+ * KV 抛错时向上抛（与改动前 readSubTokenRecord / readSubToken 的语义一致，
+ * 需要吞掉错误的调用方自己 try/catch，见 kvJson）。
+ * @param {object} env Worker 环境
+ * @param {string} key KV 键
+ * @returns {Promise<object|null>} 解析后的对象副本；缺失 / 损坏为 null
+ */
+async function kvGetJsonCached(env, key) {
+    const kv = env && env.KV;
+    const ttlMs = kvCacheTtlMs(env);
+    // 旁路：缓存关闭（KV_CACHE_TTL<=0）、非白名单键、KV 绑定不可用 → 直连 KV
+    if (ttlMs <= 0 || !isKvCacheKey(key) || !isKvCacheHost(kv)) {
+        return cloneKvCachedValue(await kvReadJsonDirect(env, key));
+    }
+
+    const holder = kvCacheHolder(kv);
+    const hit = holder.map.get(key);
+    if (hit && hit.expireAt > Date.now()) return cloneKvCachedValue(hit.value);
+
+    const inflight = kvInflightOf(kv);
+    const pending = inflight.get(key);
+    if (pending) return cloneKvCachedValue(await pending);
+
+    const versionAtStart = holder.version;
+    const task = (async () => {
+        const value = await kvReadJsonDirect(env, key);
+        // 只回填「读到对象」且期间没被写入 / 清理过的结果
+        if (value !== null && holder.version === versionAtStart) {
+            const ttl = kvCacheTtlMs(env);
+            if (ttl > 0) holder.map.set(key, { value, expireAt: Date.now() + ttl });
+        }
+        return value;
+    })();
+    inflight.set(key, task);
+    try {
+        return cloneKvCachedValue(await task);
+    } finally {
+        // 无论成功失败都摘掉 in-flight 记录，避免一次临时失败被永久固化
+        if (inflight.get(key) === task) inflight.delete(key);
+    }
+}
+
+/**
+ * 写穿透：KV 写成功后同步刷新内存缓存（只对白名单 key、且值确实是对象时生效）。
+ * 同时递增 version，让还在飞行的旧读请求放弃回写缓存。
+ * @param {object} env Worker 环境
+ * @param {string} key KV 键
+ * @param {object} value 刚写入的值
+ * @returns {void}
+ */
+function kvCacheWriteThrough(env, key, value) {
+    const kv = env && env.KV;
+    const ttlMs = kvCacheTtlMs(env);
+    if (ttlMs <= 0 || !isKvCacheKey(key) || !isKvCacheHost(kv)) return;
+    if (!value || typeof value !== "object") return;   // 与读路径一致：只缓存对象形态
+    const holder = kvCacheHolder(kv);
+    holder.map.set(key, { value: cloneKvCachedValue(value), expireAt: Date.now() + ttlMs });
+    holder.version += 1;
+}
+
+/**
+ * 清空 KV 内存缓存（强制回源），供自检 / 测试复用。
+ * 同时递增版本号并摘掉 in-flight 记录：正在进行中的读不会再把旧值写回缓存。
+ * @param {object} kv KV 绑定对象（即 env.KV）；不可用作键时无效果
+ * @param {string} [key] 指定键；省略则清空该绑定上的全部键
+ * @returns {void}
+ */
+function clearKvCache(kv, key) {
+    if (!isKvCacheHost(kv)) return;
+    const holder = KV_CACHE_STORE.get(kv);
+    const inflight = KV_CACHE_INFLIGHT.get(kv);
+    const all = key === undefined || key === null || key === "";
+    if (holder) {
+        if (all) holder.map.clear();
+        else holder.map.delete(String(key));
+        holder.version += 1;
+    }
+    if (inflight) {
+        if (all) inflight.clear();
+        else inflight.delete(String(key));
+    }
+}
+
+/**
+ * 读 KV JSON（走内存缓存，见第 3.1 节）。缺失 / 值损坏 / KV 抛错一律返回 null。
+ * @param {object} env Worker 环境
+ * @param {string} key KV 键
+ * @returns {Promise<object|null>} 解析结果副本
+ */
+async function kvJson(env, key) {
+    try {
+        return await kvGetJsonCached(env, key);
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * 写 KV JSON；写成功后写穿透刷新内存缓存（见第 3.1 节）。
+ * @param {object} env Worker 环境
+ * @param {string} key KV 键
+ * @param {object} value 待写入对象
+ * @param {object} [options] KV put 选项（如 expirationTtl）
+ * @returns {Promise<boolean>} 是否写入成功
+ */
 async function kvPutJson(env, key, value, options) {
     try {
         await env.KV.put(key, JSON.stringify(value), options);
-        return true;
     } catch {
         return false;
     }
+    kvCacheWriteThrough(env, key, value);
+    return true;
 }
 
 function errText(e) {
@@ -331,16 +569,11 @@ function uniqueSubToken(env, host, ua, previous) {
 
 /** 读取订阅 token 记录（含时间戳）；缺失或损坏时返回 { token: "", ts: 0 }。 */
 async function readSubTokenRecord(env) {
-    const raw = await env.KV.get(KV_SUB_TOKEN);
-    if (!raw) return { token: "", ts: 0 };
-    try {
-        const obj = JSON.parse(raw);
-        const token = obj && typeof obj.token === "string" ? obj.token : "";
-        const ts = obj && Number.isFinite(obj.ts) ? obj.ts : 0;
-        return { token, ts };
-    } catch {
-        return { token: "", ts: 0 };
-    }
+    const obj = await kvGetJsonCached(env, KV_SUB_TOKEN);
+    if (!obj) return { token: "", ts: 0 };
+    const token = typeof obj.token === "string" ? obj.token : "";
+    const ts = Number.isFinite(obj.ts) ? obj.ts : 0;
+    return { token, ts };
 }
 
 /** 读取订阅 token；缺失（或值损坏）时按规则生成并写入 KV（幂等）。 */
@@ -353,14 +586,9 @@ async function ensureSubToken(env, host, ua) {
 }
 
 async function readSubToken(env) {
-    const raw = await env.KV.get(KV_SUB_TOKEN);
-    if (!raw) return "";
-    try {
-        const obj = JSON.parse(raw);
-        return obj && typeof obj.token === "string" ? obj.token : "";
-    } catch {
-        return "";
-    }
+    const obj = await kvGetJsonCached(env, KV_SUB_TOKEN);
+    if (!obj) return "";
+    return typeof obj.token === "string" ? obj.token : "";
 }
 
 function maskToken(token) {
@@ -3059,10 +3287,13 @@ async function fetchVpnGateCsv() {
 }
 
 /**
- * 取 VPN Gate 落地节点池（KV 缓存 → 未命中则拉取 API + 解析 + 选点 → 回写 KV）。
- * 缓存语义（只用 KV，不做模块级内存缓存）：
+ * 取 VPN Gate 落地节点池（内存缓存 → KV 缓存 → 未命中则拉取 API + 解析 + 选点 → 回写 KV）。
+ * 缓存语义：
+ *   - 两层缓存：KV 读经 kvJson 走模块级内存缓存（见第 3.1 节，isolate 内命中就不再发 kv.get）；
+ *     本函数自己的业务 TTL 判定（有节点 3h / 空节点 5min）与 env 语义一概不变。
  *   - 命中：缓存 `{at, nodes}` 且 `Date.now() - at` 小于 TTL（有节点 3h / 空节点 5min），且节点全部通过基本校验；
- *   - 未命中：拉取 API；有节点则写 `{at, nodes}`（TTL 3h），否则写 `{at, nodes: []}`（TTL 5min）。
+ *   - 未命中：拉取 API；有节点则写 `{at, nodes}`（TTL 3h），否则写 `{at, nodes: []}`（TTL 5min）；
+ *     写成功后由 kvPutJson 写穿透刷新内存缓存，同实例的下一次订阅立即看到新池。
  * 永不抛错：任何异常 / 坏数据都按「没有可用落地节点」处理，返回 []。
  * @param {object} env Worker 环境（需含 KV）
  * @returns {Promise<object[]>} 带 name 的落地节点数组（可能为空）
@@ -3498,16 +3729,123 @@ html[data-theme="dark"] .theme-toggle .icon-moon{display:none}
  * 11. 接口实现
  * ========================================================================== */
 
+/* ------------------ 11.1 登录失败计数（isolate 级纯内存） ------------------
+ *
+ * 为什么不是 KV：公开 demo 模板会被扫，登录接口的失败计数全部落 KV 意味着攻击者
+ * 可以靠爆破请求刷掉每日 KV 读写额度（免费额度 10 万次/天），把整个实例拖进 500。
+ * 防爆破是「尽力而为」的附加防线，真正的安全底线是足够强的 ADMIN 密码，所以这里
+ * 用 isolate 级内存计数：零 KV 读写、零网络开销。
+ *
+ * 语义
+ *   - 按 IP（CF-Connecting-IP）计数，同一 IP 累计失败达到 LOGIN_FAIL_LIMIT（5）后，
+ *     在窗口内一律 429，即使密码正确也拒绝（防爆破优先于认证）。
+ *   - 滑动窗口：每次失败都把 expireAt 重置为 now + LOGIN_FAIL_TTL（600s），与旧 KV
+ *     实现的 expirationTtl 每次写刷新语义一致。过期条目视为不存在，读取时顺手删。
+ *   - 容量上限：CF 下攻击者可伪造大量来源 IP，因此条目数上限 LOGIN_FAIL_STORE_MAX
+ *     （4096）。新增条目越界时先全量清理过期条目，仍越界则按 Map 插入顺序淘汰最旧。
+ *   - 单 isolate：跨 isolate 不同步、实例重启即清空，只作为尽力限流。
+ * ------------------------------------------------------------------------- */
+
+/**
+ * 登录失败计数存储：ip -> { fails: number, expireAt: number }（expireAt 为绝对毫秒时间戳）。
+ * 只在本 isolate 内有效，从不持久化，也从不同 KV 交换数据。
+ * @type {Map<string, {fails: number, expireAt: number}>}
+ */
+const LOGIN_FAIL_STORE = new Map();
+
+/**
+ * 全量清理已过期条目（惰性清理的批量版，只在容量越界时调用）。
+ * @param {number} [now] 当前毫秒时间戳，默认 Date.now()
+ * @returns {number} 被删除的条目数
+ */
+function sweepLoginFailures(now = Date.now()) {
+    let removed = 0;
+    for (const [ip, entry] of LOGIN_FAIL_STORE) {
+        if (!entry || now >= entry.expireAt) {
+            LOGIN_FAIL_STORE.delete(ip);
+            removed += 1;
+        }
+    }
+    return removed;
+}
+
+/**
+ * 读取某 IP 当前失败次数：过期条目视为不存在并顺手删除（惰性清理）。
+ * @param {string} ip 来源 IP
+ * @param {number} [now] 当前毫秒时间戳，默认 Date.now()
+ * @returns {number} 当前失败次数，无有效条目时为 0
+ */
+function readLoginFailures(ip, now = Date.now()) {
+    const entry = LOGIN_FAIL_STORE.get(ip);
+    if (!entry) return 0;
+    if (now >= entry.expireAt) {
+        LOGIN_FAIL_STORE.delete(ip);
+        return 0;
+    }
+    return entry.fails;
+}
+
+/**
+ * 容量保护：条目数超过 LOGIN_FAIL_STORE_MAX 时，先全量清过期，再按插入顺序淘汰最旧条目。
+ * @param {string} ip 当前正在写入的 IP（保护它不被刚插入就淘汰）
+ */
+function enforceLoginFailStoreLimit(ip) {
+    if (LOGIN_FAIL_STORE.size <= LOGIN_FAIL_STORE_MAX) return;
+    sweepLoginFailures();
+    while (LOGIN_FAIL_STORE.size > LOGIN_FAIL_STORE_MAX) {
+        const oldest = LOGIN_FAIL_STORE.keys().next().value;
+        if (oldest === undefined || oldest === ip) break;   // 只剩当前条目时不再淘汰
+        LOGIN_FAIL_STORE.delete(oldest);
+    }
+}
+
+/**
+ * 记一次登录失败：过期或缺失则插入新条目（fails = 1），否则原地递增。
+ * 会在同一段同步代码里完成「取旧值 → 递增 → 写回」，因此并发请求不会丢计数。
+ * 原地递增不改变 Map 的插入顺序，存活条目的淘汰顺序保持稳定。
+ * @param {string} ip 来源 IP
+ * @returns {number} 递增后的失败次数
+ */
+function recordLoginFailure(ip) {
+    const now = Date.now();
+    const expireAt = now + LOGIN_FAIL_TTL * 1000;
+    const entry = LOGIN_FAIL_STORE.get(ip);
+    if (entry && now < entry.expireAt) {
+        entry.fails += 1;                 // 原地更新，插入顺序不变
+        entry.expireAt = expireAt;        // 滑动窗口：每次失败都往后推 TTL
+        return entry.fails;
+    }
+    if (entry) LOGIN_FAIL_STORE.delete(ip);   // 过期条目按「不存在」处理，重新排到队尾
+    LOGIN_FAIL_STORE.set(ip, { fails: 1, expireAt });
+    enforceLoginFailStoreLimit(ip);
+    return 1;
+}
+
+/**
+ * 清空整份登录失败计数（供测试 / 自检使用，HTTP 路由不调用）。
+ * 等价于「重启 isolate」后的干净状态。
+ * @returns {void}
+ */
+function clearLoginFailures() {
+    LOGIN_FAIL_STORE.clear();
+}
+
+/**
+ * POST /api/login：校验管理员密码，成功则下发会话 Cookie。
+ * 防爆破计数全部走 isolate 级内存（第 11.1 节），此函数内不访问 env.KV。
+ * @param {Request} request 原始请求
+ * @param {object} env 环境绑定（仅用于 authKey 派生）
+ * @param {string} host 请求主机名
+ * @param {string} ua User-Agent
+ * @returns {Promise<Response>}
+ */
 async function handleLogin(request, env, host, ua) {
     if (request.method !== "POST") return json({ ok: false, error: "请用 POST" }, 405);
 
     const ip = request.headers.get("cf-connecting-ip") || "unknown";
-    const failKey = `${KV_AUTH_FAIL}${ip}`;
 
-    // 防爆破：先看失败次数
-    let fails = 0;
-    try { fails = Number(await env.KV.get(failKey)) || 0; } catch { fails = 0; }
-    if (fails >= LOGIN_FAIL_LIMIT) {
+    // 防爆破：先看失败次数（同步读内存，顺带惰性清理过期条目）
+    if (readLoginFailures(ip) >= LOGIN_FAIL_LIMIT) {
         return json({ ok: false, error: "尝试次数过多，请 10 分钟后再试" }, 429);
     }
 
@@ -3518,11 +3856,16 @@ async function handleLogin(request, env, host, ua) {
     const expect = authKey(env, host, ua);
     const candidate = md5(password + host + ua);
     if (!password || !safeEqual(candidate, expect)) {
-        try { await env.KV.put(failKey, String(fails + 1), { expirationTtl: LOGIN_FAIL_TTL }); } catch { /* 忽略 */ }
+        // await request.json() 期间同 IP 的并发请求可能已经改过计数，这里重新取一次并判限。
+        // 下面整段（取计数 → 判限 → 递增写回）没有任何 await，JS 单线程下不会被别的请求穿插。
+        if (readLoginFailures(ip) >= LOGIN_FAIL_LIMIT) {
+            return json({ ok: false, error: "尝试次数过多，请 10 分钟后再试" }, 429);
+        }
+        recordLoginFailure(ip);
         return json({ ok: false, error: "密码错误" }, 401);
     }
 
-    try { await env.KV.delete(failKey); } catch { /* 忽略 */ }
+    LOGIN_FAIL_STORE.delete(ip);
     const headers = new Headers(JSON_HEADERS);
     headers.set("set-cookie", sessionCookie(expect, COOKIE_MAX_AGE));
     return new Response(JSON.stringify({ ok: true, key: expect }), { status: 200, headers });
@@ -3812,4 +4155,8 @@ export {
     GetMASQUEH3,
     GetMASQUEH2,
     parseEndpoint,
+    // KV 内存缓存：清空缓存（强制回源），供自检 / 测试复用
+    clearKvCache,
+    // 登录失败计数（isolate 内存）：清空整份存储，供自检 / 测试复用
+    clearLoginFailures,
 };

@@ -65,7 +65,7 @@
 ### 1. 打开并登录
 
 访问你的 Worker 地址（`https://<你的域名>/`），输入 `ADMIN` 的密码 → 点「登录并进入面板」。
-登录态是 30 天有效的 Cookie；同一 IP 连续输错 10 次会被锁 10 分钟。
+登录态是 30 天有效的 Cookie；同一 IP 连续输错 5 次会被锁 10 分钟。
 登录页实时请求公开接口 `/stats`（免鉴权、不读 KV），管理面板实时请求同义别名
 `/api/stats`（同路由、免鉴权）；读取失败时保留页面内置默认值。
 
@@ -317,7 +317,9 @@ YAML 订阅在生成时同步取一份 VPN Gate 的公共中继列表，渲染�
   用**常数时间比较**（逐字符异或累加，不提前返回）。
 - 会话可从三处任取其一：`Cookie: warp_auth`（`HttpOnly; Secure; SameSite=Strict; Max-Age=2592000`）、
   `X-Auth-Key` 头、`Authorization: Bearer <key>`。后两者是给脚本 / curl 用的。
-- 防爆破：同一 `CF-Connecting-IP` 连续失败 10 次后，接下来 10 分钟内一律 429。
+- 防爆破：同一 `CF-Connecting-IP` 连续失败 5 次后，接下来 10 分钟内一律 429（窗口滑动，每次失败重新计时）。
+  计数存在 **Worker isolate 的纯内存 Map** 里，不读不写 KV（10 万次/天的 KV 额度不会被登录扫描刷爆）。
+  因此它是**单 isolate 尽力限流**：跨 isolate 不同步、实例重启即清零；安全底线仍是足够强的 `ADMIN` 密码。
 - `/admin*` 未鉴权且 `Accept` 含 `text/html` 时 302 回 `/`，其余返回 401；`/api*`（除 `/api/login`）未鉴权一律 401。
 - `/` 与 `/index.html`（登录页）在已持有有效会话时直接 `302` 到 `/admin/`，不再重复要求输入密码；
   该跳转与登录页响应均为 `Cache-Control: no-store`，不会被浏览器 / CDN 缓存后误发给未登录用户。
@@ -337,7 +339,7 @@ token = md5(md5(ADMIN + host + UA) + String(Date.now()))   // 32 位小写 hex
 | `warp:wg:v1` | JSON | AmneziaWG 设备凭证（含私钥） |
 | `warp:masque:v1` | JSON | MASQUE 设备凭证（含私钥） |
 | `auth:subToken` | `{token, ts}` | 订阅 token |
-| `auth:fail:<IP>` | 失败次数 | 登录失败计数，TTL 600s |
+| `auth:fail:<IP>`（已废弃） | — | 旧版本的登录失败计数键，现已不再读 / 写 / 删；计数改为 isolate 级纯内存（按 IP、10 分钟滑动窗口、容量上限 4096 条） |
 | `vpngate:pool:v2` | `{at, nodes}` | VPN Gate 落地节点池快照：有节点缓存 3 小时，失败 / 空结果负缓存 5 分钟（TTL 10800s / 300s） |
 
 ### 注册链路
