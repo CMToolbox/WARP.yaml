@@ -82,7 +82,7 @@ const KV_SUB_TOKEN = "auth:subToken";
 // 旧版本曾写入的登录失败计数 KV 键已废弃，本版本对它不再有任何读 / 写 / 删操作。
 // VPN Gate 落地节点库存快照：{at, nodes}（详见第 8.2 节）。每次 YAML /sub 先直读它，
 // 上游成功后立刻用最新版（≤24 个）原样覆写，不设过期；上游失败保持原样。
-// v2：KV 键沿用 v2；节点展示名升级为「<国旗><中文国名>-<住宅/机房>-<n>」（如 🇯🇵日本-住宅-1），
+// v2：KV 键沿用 v2；节点展示名升级为「<国旗> <中文国名>-<住宅/机房>-<n>」（国旗与国名间有一个空格，如 🇯🇵 日本-住宅-1），
 // 旧 key（VPNGate-CC-n 命名）不再读取；v2 库存里的旧名（JP住宅-1）读入时自动迁移成新展示名
 const KV_VPNGATE = "vpngate:pool:v2";
 
@@ -1342,10 +1342,10 @@ const MIHOMO_TEMPLATE = `
 #   __VPNGATE_PROXIES__  位于 proxies: 之下（__PROXIES__ 行之后），独占一行（保留 2 空格缩进）。
 #                   生成时被替换为 VPN Gate OpenVPN 落地节点列表项；无可用节点时整行删除。
 #   __LANDING_PROXIES__  位于「🏠 落地选择」分组的 proxies: 行（独占该行的值位置）。
-#                   生成时被替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "🇦🇺澳大利亚-住宅-1", "🇯🇵日本-住宅-1", ...]。
+#                   生成时被替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "🇦🇺 澳大利亚-住宅-1", "🇯🇵 日本-住宅-1", ...]。
 #                   首项固定为「🚀 节点选择」= 不套落地（沿用 🚀 节点选择 的结果）。
 #                   其余成员先排序再添加：国家代码 ASCII 升序 → 住宅优先于机房 → 序号数值升序
-#                   （故 🇯🇵日本-住宅-2 排在 🇯🇵日本-住宅-10 前、🇯🇵日本-住宅-* 全部排在 🇯🇵日本-机房-* 前）。
+#                   （故 🇯🇵 日本-住宅-2 排在 🇯🇵 日本-住宅-10 前、🇯🇵 日本-住宅-* 全部排在 🇯🇵 日本-机房-* 前）。
 #                   排序只作用于本分组，proxies: 里的落地节点定义顺序（库存 + 上游合并顺序）不变。
 #
 # 校验（生成后必做，替换后的成品文件）：
@@ -2537,11 +2537,11 @@ function normalizeVpnGateName(name) {
 /**
  * 取落地节点名的排序键：国家代码 / 类别优先级 / 序号数值。
  *
- * 节点命名为「<国旗 emoji><中文国家名>-<住宅|机房>-<序号>」（如 `🇯🇵日本-住宅-1`）：
+ * 节点命名为「<国旗 emoji> <中文国家名>-<住宅|机房>-<序号>」（国旗与国名之间有一个空格，如 `🇯🇵 日本-住宅-1`）：
  *   - 国家代码从开头的国旗 emoji 反解（区域指示符 → 字母），因此仍能按 ISO 代码 ASCII 升序排列；
  *   - 类别与序号取名字末尾的 `-(住宅|机房)-<序号>`（国家名里允许出现连字符，不影响后缀匹配）；
  *   - 白旗 🏳️（上游国家代码缺失 / 非 ISO 码时的兜底）没有国家代码，按 `ZZZ` 排在所有真实国家之后；
- *   - 不符合 `VPNGATE_NAME_RE` 的名字（旧命名、缺国名如 `🇯🇵-住宅-1`、含换行等）返回 null（排在最后，调用方按「非法名排在所有合法名之后」处理）。
+ *   - 不符合 `VPNGATE_NAME_RE` 的名字（旧命名、无空格展示名 `🇯🇵日本-住宅-1`、缺国名如 `🇯🇵 -住宅-1`、含换行等）返回 null（排在最后，调用方按「非法名排在所有合法名之后」处理）。
  * @param {string} name 归一化后的节点名
  * @returns {{cc: string, rank: number, index: number}|null} 排序键；非法名返回 null
  */
@@ -2568,7 +2568,7 @@ function vpnGateSortKey(name) {
  * 排序键优先级：
  *   1. 国家代码（由国旗 emoji 反解出的 ISO 代码）按 ASCII 升序（`AU` < `JP` < `KR` → 同国节点连成一段）；
  *   2. 同一国家内 `住宅` 排在 `机房` 前（VPNGATE_LABEL_HOME 优先于 VPNGATE_LABEL_IDC）；
- *   3. 同一国家 + 类别内序号按数值升序（`🇯🇵日本-住宅-2` 在 `🇯🇵日本-住宅-10` 前，不做字典序比较）；
+ *   3. 同一国家 + 类别内序号按数值升序（`🇯🇵 日本-住宅-2` 在 `🇯🇵 日本-住宅-10` 前，不做字典序比较）；
  * 不符合新命名格式的名字（旧命名 / 防御性分支，正常流程不会出现）排在所有合法名之后，按字符串码升序；
  * 白旗节点（无国家代码）同样排在真实国家之后；键完全相同时返回 0，由 sort 的稳定性保持原有相对顺序。
  * @param {*} a 成员名
@@ -2594,7 +2594,7 @@ function compareVpnGateNames(a, b) {
 
 /**
  * 把「🏠 落地选择」分组的成员列表渲染成流式列表（`["🚀 节点选择"]` 或
- * `["🚀 节点选择", "🇦🇺澳大利亚-住宅-1", "🇯🇵日本-住宅-1", ...]`）。
+ * `["🚀 节点选择", "🇦🇺 澳大利亚-住宅-1", "🇯🇵 日本-住宅-1", ...]`）。
  * 首项固定为「🚀 节点选择」= 不套落地（沿用 🚀 节点选择 的结果，行为等价于「不套落地」）；
  * 其余成员先排序再添加（见 compareVpnGateNames：国家代码升序 → 住宅优先于机房 → 序号数值升序），
  * 避免多国节点交错、序号跳跃；空名（null / undefined / ""）照旧跳过；不修改传入数组。
@@ -2625,7 +2625,7 @@ function renderLandingProxies(vpnGateNames) {
  *   - __VPNGATE_PROXIES__  独占行，有落地节点则替换为节点块（其前补 1 个空行，与 WARP 节点块
  *                          的分块风格一致），无则整行删除（不留空行）；
  *   - __NODE_NAMES__       行内替换为全部 WARP 节点名（🚀 节点选择 / ⚡ 自动选择 两组各一次）；
- *   - __LANDING_PROXIES__  行内替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "🇦🇺澳大利亚-住宅-1", "🇯🇵日本-住宅-1", ...]；
+ *   - __LANDING_PROXIES__  行内替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "🇦🇺 澳大利亚-住宅-1", "🇯🇵 日本-住宅-1", ...]；
  *                          首项固定「🚀 节点选择」，其余节点先排序再添加
  *                          （国家代码升序 → 住宅优先于机房 → 序号数值升序，见 compareVpnGateNames）。
  *
@@ -2902,7 +2902,7 @@ function 生成Shadowrocket订阅(wg, masque, endpoints = CFG.endpoints, include
  *   - 只收内联 ca / cert / key 齐全的 profile：缺凭据无法渲染出站；
  *   - 落地节点经载体拨出：节点块固定带 dialer-proxy（指向「🚀 节点选择」）；
  *   - 家宽 / 机房用离线先验：HostName 以 public-vpn 开头视为机房（排序靠后），其余按家宽；
- *   - 节点命名：`<国旗><中文国家名>-<住宅|机房>-<序号>`，如 `🇯🇵日本-住宅-1`、`🇯🇵日本-机房-1`
+ *   - 节点命名：`<国旗> <中文国家名>-<住宅|机房>-<序号>`（国旗与国名间有一个空格），如 `🇯🇵 日本-住宅-1`、`🇯🇵 日本-机房-1`
  *     （国旗由上游 `CountryShort` 转区域指示符；中文名统一由 Intl.DisplayNames 生成，
  *     不做特殊覆盖；Intl 翻译不到时退回上游 `CountryLong` 或国家代码 + 白旗 🏳️）；
  *   - 池是「库存 + 最新版」两层语义：KV 里存的是上一次成功拉取的库存快照（≤24）；
@@ -2935,11 +2935,11 @@ const VPNGATE_DIALER_PROXY = "🚀 节点选择";
 const VPNGATE_LABEL_HOME = "住宅";
 const VPNGATE_LABEL_IDC = "机房";
 /**
- * 落地节点名的合法格式（校验 KV 里可能存在的旧版本 / 损坏节点）。
- * 形如 `🇯🇵日本-住宅-1`、`🇯🇵日本-机房-2`：国旗 emoji（两位区域指示符或白旗 🏳️）+ 非空国家名 +
- * `-(住宅|机房)-` + 从 1 递增的序号（无前导零）。
+ * 落地节点名的合法格式（当前展示命名）。
+ * 形如 `🇯🇵 日本-住宅-1`、`🇯🇵 日本-机房-2`：国旗 emoji（两位区域指示符或白旗 🏳️）+ 一个空格 +
+ * 非空国家名 + `-(住宅|机房)-` + 从 1 递增的序号（无前导零）。
  */
-const VPNGATE_NAME_RE = /^(?:[\u{1F1E6}-\u{1F1FF}]{2}|🏳️).+-(?:住宅|机房)-[1-9]\d*$/u;
+const VPNGATE_NAME_RE = /^(?:[\u{1F1E6}-\u{1F1FF}]{2}|🏳️) .+-(?:住宅|机房)-[1-9]\d*$/u;
 /**
  * 旧命名格式（`JP住宅-1` / `KR机房-2`）：只用于兼容迁移已存在的 KV 库存（v2 键）。
  * 读到旧名节点时 vpnGateStockNodes 会经 nameVpnGateNodes 统一改成新展示名，下游不再产生旧名。
@@ -3400,10 +3400,11 @@ function vpnGateNodeLabel(node) {
 }
 
 /**
- * 给选中的节点命名：`<国旗><中文国家名>-<住宅|机房>-<n>`，如 `🇯🇵日本-住宅-1`、`🇯🇵日本-机房-1`。
+ * 给选中的节点命名：`<国旗> <中文国家名>-<住宅|机房>-<n>`（国旗与国名间有一个空格），
+ * 如 `🇯🇵 日本-住宅-1`、`🇯🇵 日本-机房-1`。
  * 国旗与中文名来自节点上的 countryShort（上游 CountryShort 归一）与 countryLong（兜底英文名）；
  * 序号按 `(展示前缀 | 类别)` 维度在最终选点顺序中从 1 递增，保证唯一且可读
- * （如 `🇯🇵日本-住宅-1`、`🇯🇵日本-住宅-2`、`🇯🇵日本-机房-1` 各自独立计数；
+ * （如 `🇯🇵 日本-住宅-1`、`🇯🇵 日本-住宅-2`、`🇯🇵 日本-机房-1` 各自独立计数；
  *   兜底英文名恰好相同也能靠序号区分，节点名不会重复）。
  * @param {object[]} nodes 选中的节点
  * @returns {object[]} 带 name 字段的新节点数组（不改原对象）
@@ -3414,7 +3415,7 @@ function nameVpnGateNodes(nodes) {
         const cc = vpnGateNodeCountryCode(node);
         const country = resolveVpnGateCountry(cc, node && node.countryLong);
         const label = vpnGateNodeLabel(node);
-        const prefix = `${country.flag}${country.name}`;
+        const prefix = `${country.flag} ${country.name}`;
         const key = `${prefix}|${label}`;
         const index = (counters.get(key) || 0) + 1;
         counters.set(key, index);
@@ -3462,15 +3463,16 @@ function buildVpnGatePool(csvText) {
 
 /**
  * 校验一条落地节点是否还能用于渲染（KV 里可能存着旧版本 / 损坏数据）。
- * name 必须是新展示命名格式（`🇯🇵日本-住宅-1`）或旧版纯代码命名（`JP住宅-1`，仅用于库存迁移：
- * vpnGateStockNodes 会把旧名节点交给 nameVpnGateNodes 统一改成新展示名）；更早的 `VPNGate-JP-1` 仍判为不可用。
+ * name 必须是当前展示命名格式（`🇯🇵 日本-住宅-1`）或旧版纯代码命名（`JP住宅-1`，仅用于库存迁移：
+ * vpnGateStockNodes 会把旧名节点交给 nameVpnGateNodes 统一改成当前展示名）；更早的 `VPNGate-JP-1`
+ * 以及任何非上述格式（含无空格展示名 `🇯🇵日本-住宅-1`）一律判不可用。
  * @param {unknown} node 待校验对象
  * @returns {boolean}
  */
 function isValidVpnGateNode(node) {
     if (!node || typeof node !== "object") return false;
     if (typeof node.name !== "string" || !node.name) return false;
-    // 新展示命名（带国旗）或旧版代码命名（迁移兼容），两者都不匹配才丢弃
+    // 当前展示命名（带空格）或旧版纯代码命名（迁移兼容），两者都不匹配才丢弃
     if (!VPNGATE_NAME_RE.test(node.name) && !VPNGATE_LEGACY_NAME_RE.test(node.name)) return false;
     if (typeof node.host !== "string" || !node.host) return false;
     if (!Number.isInteger(node.port) || node.port < PORT_MIN || node.port > PORT_MAX) return false;
@@ -3618,8 +3620,9 @@ function normalizeVpnGateNodes(nodes) {
  * 取 KV 里的落地节点库存（覆盖前库存）。混合损坏数据只丢坏节点，不整池作废；
  * 缺失 / nodes 非数组 / 读失败（kvJson 已吞错返回 null）→ 空库存。
  * 库存最多取 VPNGATE_MAX_NODES 个（防止外来脏数据把响应撑到 48 个以上）。
- * 旧版库存里的纯代码命名（如 `JP住宅-1`，v2 键上线早期写入）在这里经 nameVpnGateNodes
- * 统一改成「国旗 + 中文国名」展示名（`🇯🇵日本-住宅-1`），因此上游失败只回退库存时也能立刻看到新名字。
+ * 旧版库存里的纯代码命名（如 `JP住宅-1`，v2 键上线早期写入）
+ * 在这里经 nameVpnGateNodes 统一改成当前「国旗 + 空格 + 中文国名」展示名（`🇯🇵 日本-住宅-1`），
+ * 因此上游失败只回退库存时也能立刻看到新名字。
  * @param {object|null} cached KV 里读到的 {at, nodes}
  * @returns {object[]} 可用库存节点数组（可能为空；name 已是新展示格式）
  */
@@ -3634,8 +3637,8 @@ function vpnGateStockNodes(cached) {
  *   - 先按顺序纳入库存节点（`host|port` 去重，同端点只留先出现的那条），位置即库存顺序；
  *   - 再遍历最新版：端点已存在 → 在原位置用最新版节点替换（保留位置、数据取新）；
  *     端点不存在 → 追加到末尾；
- *   - 最后统一走 nameVpnGateNodes 重新编号（按 `展示前缀(国旗+中文名)|类别` 从 1 递增），
- *     因此「库存里已有 `🇯🇵日本-住宅-1`」与「最新版新端点原名也叫 `🇯🇵日本-住宅-1`」不会重名。
+ *   - 最后统一走 nameVpnGateNodes 重新编号（按 `展示前缀(国旗 + 空格 + 中文名)|类别` 从 1 递增），
+ *     因此「库存里已有 `🇯🇵 日本-住宅-1`」与「最新版新端点原名也叫 `🇯🇵 日本-住宅-1`」不会重名。
  * 结果只用于渲染响应（最多 48 个），绝不回写 KV（KV 里只存最新版原样 ≤24 个）。
  * @param {object[]} stock 覆盖前库存节点（来自 vpnGateStockNodes）
  * @param {object[]} fresh 本次上游最新版节点（来自 buildVpnGatePool，已校验）
