@@ -2888,6 +2888,10 @@ function 生成Shadowrocket订阅(wg, masque, endpoints = CFG.endpoints, include
  *   - 拉取为流式读取 + 6s 超时：超时 / 读流中断时保留已完整收到的 CSV 行继续解析
  *     （上游慢响应下也能产出住宅节点）；完全无可用行 / 非 2xx / 连接失败按上游失败处理，
  *     不覆盖 KV（避免把可用库存清成空池）。
+ *   - 每次拉取（即每次 YAML 订阅）在返回前输出且仅输出一条 `[vpngate] {json}` 日志：
+ *     `{"kv":库存有效节点数,"upstream":上游本次有效节点数,"merged":最终下发节点数,"stats":{分组计数}}`
+ *     （见 summarizeVpnGateNodeStats / logVpnGatePoolStats），只含数量与「国家代码 + 类别」分组名，
+ *     不含 token / host / 端口 / 凭据；日志失败静默忽略，绝不影响订阅响应。
  * 任何失败（网络、解析、KV）都不影响订阅生成：落地节点为空时「🏠 落地选择」只剩 ["🚀 节点选择"]。
  * ------------------------------------------------------------------------- */
 
@@ -3511,6 +3515,92 @@ function mergeVpnGatePools(stock, fresh) {
     return nameVpnGateNodes(merged);
 }
 
+/** 节点名解析不出「国家代码 + 类别」时的兜底统计分组键（正常节点名不会落到这里）。 */
+const VPNGATE_STATS_UNKNOWN_GROUP = "未知";
+
+/**
+ * 统计落地节点按「国家代码 + 类别」分组后的数量（日志用的纯函数）。
+ *
+ * 分组键形如 `JP住宅` / `JP机房`：节点名用 VPNGATE_SORT_NAME_RE 拆出国家代码与类别后拼接；
+ * 解析不出来的名字（防御性分支，正常节点名均由 nameVpnGateNodes 生成）统一归入 `未知`。
+ * 键顺序固定，保证同一次拉取的日志可读、可逐次比对：
+ *   1) 合法分组按国家代码 ASCII 升序；
+ *   2) 同一国家内 `住宅` 排在 `机房` 前；
+ *   3) `未知` 排在所有合法分组之后。
+ * 空节点列表（或非数组）返回 `{}`。
+ * @param {object[]} nodes 最终下发的落地节点数组（只读 `name` 字段）
+ * @returns {Record<string, number>} 分组键 → 节点数（普通对象，键的插入顺序即排序后的顺序）
+ */
+function summarizeVpnGateNodeStats(nodes) {
+    const list = Array.isArray(nodes) ? nodes : [];
+    const counts = new Map();   // 分组键 -> 节点数
+    const meta = new Map();     // 分组键 -> {unknown, cc, rank}（排序用元数据）
+    for (const node of list) {
+        const rawName = node && typeof node.name === "string" ? node.name : "";
+        const parts = VPNGATE_SORT_NAME_RE.exec(rawName);
+        const group = parts
+            ? `${parts[1]}${parts[2]}`
+            : VPNGATE_STATS_UNKNOWN_GROUP;
+        if (!meta.has(group)) {
+            meta.set(group, parts
+                ? {
+                    unknown: false,
+                    cc: parts[1],
+                    rank: parts[2] === VPNGATE_LABEL_HOME ? VPNGATE_SORT_RANK_HOME : VPNGATE_SORT_RANK_IDC,
+                }
+                : { unknown: true, cc: "", rank: VPNGATE_SORT_RANK_HOME });
+        }
+        counts.set(group, (counts.get(group) || 0) + 1);
+    }
+    const ordered = [...counts.keys()].sort((a, b) => {
+        const ma = meta.get(a);
+        const mb = meta.get(b);
+        if (ma.unknown || mb.unknown) {
+            if (ma.unknown && mb.unknown) return a < b ? -1 : a > b ? 1 : 0;
+            return ma.unknown ? 1 : -1;
+        }
+        if (ma.cc !== mb.cc) return ma.cc < mb.cc ? -1 : 1;
+        if (ma.rank !== mb.rank) return ma.rank < mb.rank ? -1 : 1;
+        return a < b ? -1 : a > b ? 1 : 0;
+    });
+    const stats = {};
+    for (const group of ordered) {
+        stats[group] = counts.get(group);
+    }
+    return stats;
+}
+
+/**
+ * 输出一条 VPN Gate 落地节点拉取统计日志（每次 loadVPNGatePool 调用恰好 1 条），形如：
+ *   `[vpngate] {"kv":12,"upstream":24,"merged":30,"stats":{"JP住宅":5,"JP机房":2,"US住宅":3}}`
+ *
+ * 四个字段：
+ *   - `kv`：本次从 KV 库存读取并归一化后的有效节点数（stock.length）；
+ *   - `upstream`：本次从上游实际解析并入选的有效节点数（fresh.length；上游失败为 0）；
+ *   - `merged`：库存与最新版合并去重后最终下发的节点数（回退库存时为库存数）；
+ *   - `stats`：最终下发节点按「国家代码 + 类别」分组的计数（见 summarizeVpnGateNodeStats），空节点为 `{}`。
+ * 日志只含数量与统计分组名，不含 token / 主机 / 端口 / 凭据 / PEM / UA。
+ * 本函数永不抛错（内部 try/catch 静默忽略）：日志只是观测手段，绝不能影响订阅响应。
+ * @param {number} kvCount KV 库存有效节点数（stock.length）
+ * @param {number} upstreamCount 上游本次有效节点数（fresh.length）
+ * @param {object[]} mergedNodes 最终返回的落地节点数组
+ * @returns {void}
+ */
+function logVpnGatePoolStats(kvCount, upstreamCount, mergedNodes) {
+    try {
+        const nodes = Array.isArray(mergedNodes) ? mergedNodes : [];
+        const payload = {
+            kv: Number.isFinite(kvCount) ? kvCount : 0,
+            upstream: Number.isFinite(upstreamCount) ? upstreamCount : 0,
+            merged: nodes.length,
+            stats: summarizeVpnGateNodeStats(nodes),
+        };
+        console.log(`[vpngate] ${JSON.stringify(payload)}`);
+    } catch {
+        // 序列化失败 / console 不可用：静默忽略，订阅照常返回
+    }
+}
+
 /**
  * 取 VPN Gate 落地节点（每次 YAML 订阅：读 KV 库存 + 实时请求上游，上游成功就更新库存）。
  * 流程：
@@ -3521,6 +3611,8 @@ function mergeVpnGatePools(stock, fresh) {
  *      （不设 expirationTtl：上游故障期间库存不会过期，直到下次成功覆写；写入的是 fresh
  *      而不是合并结果，避免 KV 越写越大），**再**返回 mergeVpnGatePools(stock, fresh)；
  *   4) fresh 为空（上游失败）：不写 / 不删 KV，直接返回 stock（至少还有库存可用）。
+ * 无论走哪条分支，返回前都调用 logVpnGatePoolStats 输出且仅输出一条 `[vpngate] {json}` 统计日志
+ * （KV 库存数 / 上游有效数 / 最终下发数 / 分组统计，见第 8.2 节）；日志失败静默忽略。
  * 永不抛错：任一步异常都退化为「只用当前已拿到的一半」（最坏返回 []）。
  * @param {object} env Worker 环境（需含 KV）
  * @returns {Promise<object[]>} 带 name 的落地节点数组（可能为空）
@@ -3543,7 +3635,10 @@ async function loadVPNGatePool(env) {
     }
 
     // 4) 上游失败：不动 KV（不覆盖、不写空池），只用库存兜底
-    if (!fresh.length) return stock;
+    if (!fresh.length) {
+        logVpnGatePoolStats(stock.length, 0, stock);
+        return stock;
+    }
 
     // 3) 上游成功：先把最新版原样写入库存（不设 TTL、不写合并结果），再合并下发
     try {
@@ -3551,11 +3646,14 @@ async function loadVPNGatePool(env) {
     } catch {
         // kvPutJson 本身已吞错；这里再兜一层，写失败不影响本次仍然下发合并结果
     }
+    let merged;
     try {
-        return mergeVpnGatePools(stock, fresh);
+        merged = mergeVpnGatePools(stock, fresh);
     } catch {
-        return stock;
+        merged = stock;
     }
+    logVpnGatePoolStats(stock.length, fresh.length, merged);
+    return merged;
 }
 
 /* ============================================================================
