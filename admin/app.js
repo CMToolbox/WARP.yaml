@@ -57,6 +57,7 @@
             checkPassed: false,
             verifying: false,
             verifyToken: 0,
+            checkToken: "",      // 最近一次 /api/check 成功后服务端签发的验证凭据（免重复验证），表单变化即作废
             submitting: false,
             cmToken: 0,
             cmLoading: false,
@@ -3520,21 +3521,25 @@
         updateChainSummary();
     }
 
-    /** 读取链式节点列表（仅 enabled 后调用）。回填 5 分钟内有效的本地测试缓存，首次加载自动测试未缓存节点。 */
+    /**
+     * 读取链式节点列表（仅 enabled 后调用）。回填 5 分钟内有效的本地测试缓存，首次加载自动测试未缓存节点。
+     * @returns {Promise<boolean>} 是否成功读到服务端列表（网络异常 / 响应非法 / 未启用时为 false）；
+     *                             调用方据此决定提示文案，现有调用点可忽略返回值
+     */
     async function loadChainList() {
-        if (!state.chain.enabled) return;
+        if (!state.chain.enabled) return false;
         var r;
         try {
             r = await api("/api/chain");
         } catch (e) {
             log("读取链式节点失败：" + chainErrText(e), "err");
             renderChainList();
-            return;
+            return false;
         }
         if (!r.ok || !r.body || r.body.ok !== true || !Array.isArray(r.body.nodes)) {
             log("读取链式节点失败：" + errOf(r), "err");
             renderChainList();
-            return;
+            return false;
         }
         state.chain.nodes = r.body.nodes;
         var alive = {};
@@ -3591,6 +3596,7 @@
                 runChainTestBatch(pending, { auto: true });
             }
         }
+        return true;
     }
 
     /** 单次重试间隔（毫秒）；定时器不可用时立即继续。 */
@@ -4088,17 +4094,28 @@
         toast("已恢复「" + saved.name + "」", "ok");
         renderChainList();
         renderCmList();
-        /* 后端把恢复的节点追加在末尾：不在末尾时 PATCH 顺序回到原位置（失败只记日志，退化为末尾） */
+        /* 后端把恢复的节点追加在末尾：不在末尾时 PATCH 顺序回到原位置；
+           PATCH 失败时必须从服务端重新对齐（节点回到末尾），否则面板顺序与订阅 YAML 长期不一致 */
         if (pos < state.chain.nodes.length - 1) {
             var order = [];
             for (var i = 0; i < state.chain.nodes.length; i += 1) order.push(state.chain.nodes[i].id);
+            var patchFailed = false;
             try {
                 var pr = await api("/api/chain", { method: "PATCH", body: { order: order } });
                 if (!pr || !pr.ok || !pr.body || pr.body.ok !== true) {
                     log("恢复节点原位置失败：顺序已退化为末尾", "err");
+                    patchFailed = true;
                 }
             } catch (e2) {
                 log("恢复节点原位置失败：" + chainErrText(e2), "err");
+                patchFailed = true;
+            }
+            if (patchFailed) {
+                /* loadChainList 只重写 state.chain.nodes / statuses，待撤回卡片逻辑不受影响；
+                   先对齐再提示：读失败时面板仍停在本地顺序，提示文案必须如实反映 */
+                var synced = await loadChainList();
+                renderCmList();
+                toast(synced ? "顺序保存失败，已按服务端顺序刷新" : "顺序保存失败，且刷新失败，请手动刷新页面", "err");
             }
         }
     }
@@ -4274,6 +4291,7 @@
         state.chain.verifyToken += 1;
         state.chain.verifying = false;
         state.chain.checkPassed = false;
+        state.chain.checkToken = "";
         chainSetCheckResult(null);
         chainSetFormError(chainCredentialsMismatch() ? "用户名与密码必须同时填写或同时留空" : "");
         chainUpdateProtocolHint();
@@ -4299,6 +4317,7 @@
         state.chain.verifying = false;
         state.chain.submitting = false;
         state.chain.verifyToken += 1;
+        state.chain.checkToken = "";
         chainSetFormError("");
         chainSetCheckResult(null);
         chainUpdateProtocolHint();
@@ -4408,6 +4427,7 @@
         if (!name) {
             chainSetFormError("请输入节点名称");
             state.chain.checkPassed = false;
+            state.chain.checkToken = "";
             chainUpdateCheckButton();
             return;
         }
@@ -4415,6 +4435,7 @@
         if (nameError) {
             chainSetFormError(nameError);
             state.chain.checkPassed = false;
+            state.chain.checkToken = "";
             chainUpdateCheckButton();
             return;
         }
@@ -4422,6 +4443,7 @@
         if (collected.error) {
             chainSetFormError(collected.error);
             state.chain.checkPassed = false;
+            state.chain.checkToken = "";
             chainUpdateCheckButton();
             return;
         }
@@ -4430,6 +4452,7 @@
         state.chain.verifyToken = token;
         state.chain.verifying = true;
         state.chain.checkPassed = false;
+        state.chain.checkToken = "";
         chainSetCheckResult({ state: "wait", text: "正在验证代理可用性…" });
         chainUpdateCheckButton();
         var r = null;
@@ -4442,14 +4465,18 @@
         if (token !== state.chain.verifyToken) return;
         state.chain.verifying = false;
         if (failed) {
+            state.chain.checkToken = "";
             chainSetCheckResult({ state: "fail", text: "验证失败：" + failed });
             chainUpdateCheckButton();
             return;
         }
         if (r && r.ok && r.body && r.body.success === true) {
             state.chain.checkPassed = true;
+            /* 服务端签发的验证凭据：带上后添加时免重复验证；缺失则为空串，后端会回退为重新验证 */
+            state.chain.checkToken = r.body.verifyToken ? String(r.body.verifyToken) : "";
             chainSetCheckResult({ state: "ok", text: chainCheckOkText(r.body) });
         } else {
+            state.chain.checkToken = "";
             var reason = r && r.body && r.body.error ? r.body.error : (r ? errOf(r) : "未知错误");
             chainSetCheckResult({ state: "fail", text: "验证失败：" + reason });
         }
@@ -4485,7 +4512,8 @@
             host: collected.payload.host,
             port: collected.payload.port,
             username: collected.payload.username,
-            password: collected.payload.password
+            password: collected.payload.password,
+            verifyToken: state.chain.checkToken || ""
         };
         state.chain.submitting = true;
         chainUpdateCheckButton();
@@ -5241,11 +5269,15 @@
         for (var i = 0; i < entries.length; i += 1) {
             var item = entries[i];
             if (item && item.status && item.status.state === "testing") item.status = { state: "pending" };
+            if (item) item.verifyToken = "";
         }
         state.chain.cmRegion = regionKey;
         if (chainEl.cmRegion) chainEl.cmRegion.value = regionKey;
         var regionEntries = cmRegionEntries(regionKey);
-        for (var j = 0; j < regionEntries.length; j += 1) regionEntries[j].status = { state: "pending" };
+        for (var j = 0; j < regionEntries.length; j += 1) {
+            regionEntries[j].status = { state: "pending" };
+            regionEntries[j].verifyToken = "";
+        }
         renderCmList();
         updateCmStatus(0, regionEntries.length, 0);
         await verifyCmEntries(token, regionEntries);
@@ -5269,6 +5301,7 @@
                 var current = list[index];
                 index += 1;
                 current.status = { state: "testing" };
+                current.verifyToken = "";
                 updateCmItem(current);
                 var result = { state: "fail", ms: 0, error: "" };
                 try {
@@ -5292,10 +5325,14 @@
                             countryCode: r.body.countryCode || "",
                             city: r.body.city || ""
                         };
+                        /* 服务端签发的验证凭据：添加时带上可免重复验证；缺失则后端重新验证 */
+                        current.verifyToken = r.body.verifyToken ? String(r.body.verifyToken) : "";
                     } else {
+                        current.verifyToken = "";
                         result = { state: "fail", ms: 0, error: r.body && r.body.error ? r.body.error : errOf(r) };
                     }
                 } catch (e) {
+                    current.verifyToken = "";
                     result = { state: "fail", ms: 0, error: chainErrText(e) };
                 }
                 if (token !== state.chain.cmToken) return;
@@ -5333,7 +5370,8 @@
             host: entry.host,
             port: entry.port,
             username: entry.username,
-            password: entry.password
+            password: entry.password,
+            verifyToken: entry.verifyToken || ""
         };
         var r = null;
         var failed = "";

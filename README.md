@@ -106,11 +106,16 @@
 `socks5` / `http` 节点（HTTPS 代理写成 `http` + `tls: true` + `skip-cert-verify: true`，**跳过证书校验**），
 统一带 `dialer-proxy: "🚀 节点选择"`（先经 WARP 再走落地代理），并按添加顺序排进「🏠 落地选择」分组。
 
-- 自定义代理添加前会实时验证：经代理 CONNECT `www.iplocate.io:443` 并查询出口 IP，验证不通过不允许写入；
-  CM 代理池条目在面板里已逐条验证通过后才可点击添加，后端写入时不再重复验证；
+- 添加前必须通过代理可用性验证：经代理 CONNECT `www.iplocate.io:443` 并查询出口 IP，验证不通过不允许写入；
+  `/api/check` 验证成功时会签发一个短期**验证凭据**（`verifyToken`，HMAC-SHA256，绑定 `协议 | 地址 | 端口 | 用户名 | 密码`，
+  15 分钟内有效），添加时带上它可免于重复验证；**没有、无效或已过期的凭据一律由后端重新验证**，
+  `source` 字段只影响节点命名（自定义用 `name`，CM 代理池用 `baseName` 自动编号），不再决定是否跳过验证；
 - 节点名全局唯一：不得与已有链式节点重名，也不得撞上 WARP 节点名（`AmneziaWG-N` / `MASQUE_H2-N` / `MASQUE_H3-N`）、
   VPN Gate 落地节点名（`*-住宅-N` / `*-机房-N`）或 mihomo 保留名（`🚀 节点选择` 等）；
-- 同一 `协议 + 地址 + 端口 + 用户名` 的代理只允许保存一次；
+- 同一 `协议 + 地址 + 端口 + 用户名` 的代理只允许保存一次；IPv6 地址统一按规范化形态保存
+  （小写、去前导零、最长零段压缩为 `::`，如 `2001:0DB8:0:0:0:0:0:1` 与 `2001:db8::1` 视为同一个地址），
+  因此换一种等价写法无法绕过查重；内嵌 IPv4 的 IPv6 字面量（如 `::ffff:1.2.3.4`）会被统一存成十六进制形态
+  （`::ffff:102:304`），地址语义与连接目标不变；
 - CM 代理池条目的节点名由后端自动编号：`<国旗> <中文国名>-<协议大写>-<序号>`（如 `🇺🇸 美国-HTTP-1`），
   同前缀从 1 开始递增、空洞不复用（已有 -1、-3 时新增 -4）；
 - 用户名与密码要么都填、要么都留空（只填一个会被前后端同时拒绝）；
@@ -370,13 +375,21 @@ YAML 订阅在生成时同步取一份 VPN Gate 的公共中继列表，渲染�
   用内置 TLS 客户端（TLS 1.3 / 1.2，支持 AES-GCM 与 ChaCha20-Poly1305）握手后 `GET /api/lookup`
   取出口 IP / 国家 / 城市，超时 12 秒；HTTPS 代理连接显式 `insecure: true` **跳过证书校验**
   （`acceptCertificate` 本来也不校验证书链）。返回 `{success, ip, country, countryCode, city, responseTime, error}`，
-  失败同样 HTTP 200（`success: false` + 可读 `error`），只有请求体非法才返回 400 `{ok:false, error}`。
-- **添加**：`POST /api/chain` 先做命名 / 去重检查；`source:"custom"` 的自定义代理会再执行一次代理验证
-  （失败返回 `400 {ok:false, code:"CHECK_FAILED", ...}`），`source:"cm"` 的 CM 代理池条目在面板里
-  已验证过，不再重复验证；随后在 isolate 级互斥队列里重读 KV、定名并写入。
+  失败同样 HTTP 200（`success: false` + 可读 `error`），只有请求体非法才返回 400 `{ok:false, error}`；
+  验证成功时额外返回 `verifyToken`（见下）。
+- **添加**：`POST /api/chain` 先做命名 / 去重检查，再做添加前验证：请求体可携带 `verifyToken`
+  （由 `/api/check` 签发，HMAC-SHA256，绑定 `协议 | 地址 | 端口 | 用户名 | 密码`，15 分钟内有效），
+  凭据校验通过则免于重复验证；**没有、无效或已过期的 `verifyToken` 一律由后端重新执行一次代理验证**
+  （失败返回 `400 {ok:false, code:"CHECK_FAILED", ...}`）。`source` 字段只影响命名
+  （`custom` 用 `name`，`cm` 用 `baseName` 自动编号），**不再决定是否跳过验证**；
+  随后在 isolate 级互斥队列里重读 KV、定名并写入。
   自定义名称与现有节点重名、撞 WARP 节点名形态、撞 VPN Gate 节点名形态或 mihomo 保留名一律
   `409 {ok:false, code:"NAME_CONFLICT"}`；同 `protocol + host + port + username` 返回
-  `409 {ok:false, code:"DUPLICATE_PROXY"}`。
+  `409 {ok:false, code:"DUPLICATE_PROXY"}`（IPv6 按规范化形态比较，等价写法无法绕过；
+  内嵌 IPv4 的 IPv6 字面量如 `::ffff:1.2.3.4` 统一存成十六进制形态 `::ffff:102:304`，地址语义与连接目标不变）。
+- **并发**：写路径是「直读整表 → 修改 → 整表写回」，只在单 isolate 内用 Promise 队列串行；
+  **不同 isolate 的并发写存在极低概率互相覆盖**（后写覆盖先写），单管理员低频操作下可接受；
+  若需要强一致，需改用 Durable Object 或按节点分键存储。
 - **CM 代理池**：前端自动并发拉取 `EDT-Pages/Proxy-List` 的 socks5 / http / https 三种列表
   （每个列表都是原始 GitHub raw + 3 个镜像并发抢占，`Promise.any` 取先成功者并中止其余），
   合并去重后统一按地区聚合（不让用户选协议；某一种列表失败时用其余列表继续，并在汇总里提示）。
@@ -385,7 +398,8 @@ YAML 订阅在生成时同步取一份 VPN Gate 的公共中继列表，渲染�
   其余选项按大洲（亚洲 / 欧洲 / 北美洲 / …）用 `optgroup` 分组；选择地区后只对该地区条目并发调用
   `/api/check` 验证（并发 6），明细里展示每个代理的协议（SOCKS5 / HTTP / HTTPS）与脱敏地址，
   切换地区会自动丢弃旧结果并验证新地区；勾选「仅显示可用」时未通过的条目用 hidden 隐藏，
-  验证过程中测出的可用项会立即出现，无需反复勾选。添加时
+  验证过程中测出的可用项会立即出现，无需反复勾选。验证通过的条目会保存该次 `/api/check` 签发的
+  `verifyToken`，添加时带上它可免于重复验证（凭据无效或过期时后端会重新验证一次）。添加时
   `baseName = "<国旗> <中文国名>-<协议大写>"`（如 `🇺🇸 美国-HTTP`），
   后端自动编号 `<baseName>-<序号>`：扫描所有链式节点里该前缀的最大序号 +1，无则从 -1 开始，空洞不复用。
 - **测试容错与缓存（面板）**：单节点测试失败自动重试，最多 3 次（任一次成功即判可用；三次都失败才 `fail`，
@@ -422,9 +436,9 @@ YAML 订阅在生成时同步取一份 VPN Gate 的公共中继列表，渲染�
 | POST | `/api/subtoken/reset` | 是 | 重新生成订阅 token |
 | POST | `/api/reg` | 是 | 注册凭证（`stage`: `wg` / `masque` / `all`） |
 | GET | `/api/keys` | 是 | 导出完整凭证（**唯一含私钥的接口**） |
-| POST | `/api/check` | 是 | 验证链式代理可用性：请求 `{protocol, host, port, username?, password?}`，返回 `{success, ip, country, countryCode, city, responseTime, error}`（失败也 200，请求体非法 400） |
+| POST | `/api/check` | 是 | 验证链式代理可用性：请求 `{protocol, host, port, username?, password?}`，返回 `{success, ip, country, countryCode, city, responseTime, error}`（失败也 200，请求体非法 400）；验证成功时额外返回 `verifyToken`（HMAC-SHA256，绑定 协议 / 地址 / 端口 / 用户名 / 密码，15 分钟内有效，签发失败为空串） |
 | GET | `/api/chain` | 是 | 列出全部链式落地节点：`{ok:true, nodes:[...]}` |
-| POST | `/api/chain` | 是 | 添加链式落地节点：自定义 `{source:"custom", name, protocol, host, port, username?, password?}`（添加前执行代理验证）；CM 代理池 `{source:"cm", baseName, protocol, host, port, username?, password?}`（自动编号，不再重复验证）；成功 `{ok:true, node}`，冲突 409（`NAME_CONFLICT` / `DUPLICATE_PROXY`），自定义验证失败 400（`CHECK_FAILED`） |
+| POST | `/api/chain` | 是 | 添加链式落地节点：自定义 `{source:"custom", name, protocol, host, port, username?, password?, verifyToken?}`；CM 代理池 `{source:"cm", baseName, protocol, host, port, username?, password?, verifyToken?}`（自动编号）。携带有效 `verifyToken` 时免重复验证，**没有 / 无效 / 过期的 `verifyToken` 一律由后端重新执行代理验证**（`source` 只影响命名）；成功 `{ok:true, node}`，冲突 409（`NAME_CONFLICT` / `DUPLICATE_PROXY`），验证失败 400（`CHECK_FAILED`） |
 | PATCH | `/api/chain` | 是 | 重排链式落地节点顺序：请求 `{order:["id1","id2",...]}`（必须是当前全部节点 id 的完整无重复集合），按该顺序写回 `chain:nodes:v1`；成功 `{ok:true, nodes:[...]}`，非法入参 400 `INVALID_ORDER`，集合不完整 / 重复 / 未知 id 409 `ORDER_MISMATCH`，KV 读失败或损坏 500（不覆盖存量） |
 | DELETE | `/api/chain?id=<id>` | 是 | 删除指定链式落地节点：成功 `{ok:true}`，不存在 404 |
 | GET | `/sub?token=...` | token | 订阅配置；token 缺失/错误一律 404，不返回任何提示。按请求 UA 分流：UA 小写包含 `shadowrocket` 返回小火箭订阅（`wg://` / `masque://` 链接的 Base64 列表，`text/plain`），其余 UA 返回 mihomo YAML；来源 IP 为 IPv6（优先 `CF-Connecting-IP`，缺失回退 `X-Forwarded-For` 首项 / `X-Real-IP` 判定）时追加各协议 `ipv6s` 补充节点，否则保持原 IPv4 输出不变 |
@@ -511,7 +525,8 @@ Cloudflare 最终一致机制决定，通常很快）。
    建议 **≥ v1.19.29**。
 10. **链式代理验证依赖 `www.iplocate.io` 与 Cloudflare TCP sockets**。`/api/check` 与自定义代理的添加前校验
     都要经代理 CONNECT `www.iplocate.io:443` 后查询出口信息，并依赖 Worker 的 `cloudflare:sockets` 能力
-    （`connect()`）；CM 代理池条目在面板里验证通过后添加时，后端不再重复校验；目标站点不可达、被限流、
+    （`connect()`）；CM 代理池条目在面板里验证通过后，添加时会带上 `/api/check` 签发的 `verifyToken` 免重复验证，
+    没有、无效或过期的 `verifyToken` 一律由后端重新校验；目标站点不可达、被限流、
     代理不支持 CONNECT / 认证失败 / 超时（12 秒）都会判定为不可用。
     `wrangler.toml` 的 `compatibility_date = 2024-11-06` 已支持该模块，本地 Node 环境无法直接运行。
 11. **链式代理的凭据保存在 KV**。`chain:nodes:v1` 里的代理地址、用户名与密码为明文（面板不展示密码明文，

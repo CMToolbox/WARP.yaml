@@ -4675,7 +4675,11 @@ async function handleStats(env, method = "GET", ua = "") {
  *   - username/password 要么都填、要么都空（只填一个直接拒绝）；
  *   - 节点名全局唯一，且不得与保留名 / WARP 节点名 / VPN Gate 落地节点名形态冲突；
  *   - 同一 protocol + host + port + username 的代理只允许添加一次；
- *   - 添加前必须通过代理可用性验证（经代理 CONNECT www.iplocate.io:443 后查询出口信息）。
+ *   - host 为 IPv6 时统一存**规范化形态**（见 normalizeChainHost：小写、去前导零、零段压缩），
+ *     去重与验证凭据都按同一形态比较；读 KV 时 normalizeChainNode 会顺带把历史非规范写法归一；
+ *   - 添加前必须通过代理可用性验证（经代理 CONNECT www.iplocate.io:443 后查询出口信息），
+ *     或携带由 /api/check 签发且仍在有效期内的验证凭据（verifyToken，见 12.2）；
+ *     source 只影响命名，不再决定是否跳过验证。
  * 订阅渲染：YAML 分支里渲染为 mihomo socks5 / http 节点（https => http + tls + skip-cert-verify），
  *   均带 dialer-proxy: "🚀 节点选择"；按 KV 数组顺序（默认添加顺序，PATCH /api/chain 可重排）排在
  *   VPN Gate 节点之前进入「🏠 落地选择」分组。
@@ -4749,8 +4753,13 @@ function parseChainPort(value) {
 
 /**
  * 归一化代理主机：去首尾空白、去 IPv6 方括号；只允许域名 / IPv4 / IPv6 字面量，拒绝空白与符号注入。
+ * IPv6 统一返回**规范化形态**（小写、去前导零、最长零段压缩为 `::`，如 `2001:0DB8:0:0:0:0:0:1` → `2001:db8::1`、
+ * `0:0:0:0:0:0:0:1` → `::1`），因此同一地址的不同写法会落到同一个字符串上，去重（`chainProxyKey`）与
+ * 验证凭据（`chainVerifySigningString`）都按同一形态比较，无法再用等价写法绕过。
+ * 读 KV 时 `normalizeChainNode` 复用本函数，历史遗留的非规范写法会被顺带归一。
+ * 域名与 IPv4 原样返回（**不**套 URL 解析，避免域名被改写）。
  * @param {unknown} value 原始值
- * @returns {string} 归一化后的主机，或空串表示非法
+ * @returns {string} 归一化后的主机（IPv6 为规范形态），或空串表示非法
  */
 function normalizeChainHost(value) {
     if (typeof value !== "string") return "";
@@ -4760,12 +4769,17 @@ function normalizeChainHost(value) {
     if (!host || host.length > 253) return "";
     if (!/^[A-Za-z0-9._:\-]+$/.test(host)) return "";
     if (host.includes(":")) {
-        // IPv6 必须能被解析（非法字面量直接拒绝）
+        // IPv6 必须能被解析（非法字面量直接拒绝），并取解析器给出的规范形态
+        let canonical = "";
         try {
-            new URL(`http://[${host}]/`);
+            const parsed = new URL(`http://[${host}]/`);
+            const name = parsed.hostname;
+            canonical = name.startsWith("[") && name.endsWith("]") ? name.slice(1, -1) : name;
         } catch {
             return "";
         }
+        if (!canonical) return "";
+        host = canonical;
     }
     return host;
 }
@@ -4813,6 +4827,8 @@ function parseChainProxyFields(payload) {
 
 /**
  * 校验 POST /api/chain 请求体（在 parseChainProxyFields 基础上加 source 与名称规则）。
+ * source 只影响命名（custom 用 name、cm 用 baseName 自动编号），不影响是否执行添加前验证；
+ * 请求体里的 verifyToken 不在此校验，由 handleChainAdd 单独判定。
  * @param {unknown} payload 请求体
  * @returns {{ok: boolean, source?: string,
  *            proxy?: {protocol: string, host: string, port: number, username: string, password: string},
@@ -5081,6 +5097,10 @@ async function writeChainNodes(env, nodes) {
  * isolate 级写互斥：把「读列表 → 计算名称 / 查重 → 写 KV」串成 Promise 链，
  * 避免同一 isolate 内并发添加时出现重名或后写覆盖先写。不同 isolate 之间的并发
  * 仍由 KV 最终一致语义兜底（单管理员低频操作，可接受）。
+ *
+ * 注意：链式写路径是「直读整表 → 修改 → 整表写回」，队列只保证**同一 isolate 内**串行；
+ * 不同 isolate 的并发写存在极低概率互相覆盖（后写覆盖先写）。单管理员低频操作下可接受，
+ * 若需要强一致需改用 Durable Object 或按节点分键存储。
  * @template T
  * @param {() => Promise<T>} fn 临界区逻辑
  * @returns {Promise<T>}
@@ -5090,6 +5110,110 @@ function withChainLock(fn) {
     const run = chainWriteQueue.then(fn, fn);
     chainWriteQueue = run.then(() => undefined, () => undefined);
     return run;
+}
+
+/* ---------------------------------------------------------------------------
+ * 12.0 验证凭据（verifyToken）
+ *
+ * 目的：让「面板里刚刚验证通过」的条目在添加时免于重复发一次 12 秒的代理验证，
+ *       但**不能**让客户端凭一个字段就跳过验证（source 完全由客户端控制）。
+ * 做法：/api/check 验证成功时用 ADMIN 派生密钥签发一个短期凭据，绑定
+ *       协议 | 地址 | 端口 | 用户名 | 密码 与过期时间；POST /api/chain 携带该凭据且
+ *       校验通过（未过期、未超长、签名匹配）才免验证，否则一律由后端重新验证。
+ * ------------------------------------------------------------------------- */
+
+/** 验证凭据有效期（15 分钟）。 */
+const CHAIN_VERIFY_TOKEN_TTL_MS = 15 * 60 * 1000;
+/** 签名域标签（与其它用途的 HMAC 隔离）。 */
+const CHAIN_VERIFY_SIGN_DOMAIN = "chain-verify-v1";
+
+/**
+ * 由 ADMIN 派生验证凭据的 HMAC-SHA256 密钥。
+ * @param {object} env Worker 环境（需含 ADMIN）
+ * @returns {Promise<CryptoKey|null>} 密钥；env / ADMIN 缺失或派生失败时返回 null
+ */
+async function chainVerifyKey(env) {
+    if (!env || env.ADMIN === undefined || env.ADMIN === null || String(env.ADMIN) === "") return null;
+    try {
+        return await crypto.subtle.importKey(
+            "raw",
+            te.encode("chain-verify|" + String(env.ADMIN)),
+            { name: "HMAC", hash: "SHA-256" },
+            false,
+            ["sign"],
+        );
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * 验证凭据的签名原文：域标签 | 协议 | 地址 | 端口 | 用户名 | 密码 | 过期时间。
+ * proxy 必须已由 parseChainProxyFields 归一化（host 已是规范形态），否则同一代理的
+ * 不同写法会得到不同签名。
+ * @param {{protocol: string, host: string, port: number, username: string, password: string}} proxy 代理字段
+ * @param {number} exp 过期时间戳（毫秒）
+ * @returns {string} 签名原文
+ */
+function chainVerifySigningString(proxy, exp) {
+    return `${CHAIN_VERIFY_SIGN_DOMAIN}|${proxy.protocol}|${proxy.host}|${proxy.port}|${proxy.username}|${proxy.password}|${exp}`;
+}
+
+/**
+ * 为一个已通过验证的代理签发验证凭据（形如 `<exp>.<base64 签名>`）。
+ * 任何异常 / 无密钥时返回空串——宁可没有凭据，让添加时回退为重新验证。
+ * @param {object} env Worker 环境
+ * @param {{protocol: string, host: string, port: number, username: string, password: string}} proxy 已归一化的代理字段
+ * @returns {Promise<string>} 凭据文本，或空串表示签发失败
+ */
+async function issueChainVerifyToken(env, proxy) {
+    try {
+        const key = await chainVerifyKey(env);
+        if (!key) return "";
+        const exp = Date.now() + CHAIN_VERIFY_TOKEN_TTL_MS;
+        const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, te.encode(chainVerifySigningString(proxy, exp))));
+        return `${exp}.${b64(sig)}`;
+    } catch {
+        return "";
+    }
+}
+
+/**
+ * 校验验证凭据：格式、有效期（未过期且不得超出 TTL + 60s 容差，防止伪造超长有效期）
+ * 与签名（常数时间比较）。本函数绝不抛错，任何不满足都返回 false。
+ * @param {object} env Worker 环境
+ * @param {{protocol: string, host: string, port: number, username: string, password: string}} proxy 已归一化的代理字段
+ * @param {string} token 凭据文本
+ * @returns {Promise<boolean>} 是否有效
+ */
+async function verifyChainVerifyToken(env, proxy, token) {
+    try {
+        if (typeof token !== "string") return false;
+        const text = token.trim();
+        if (!text) return false;
+        const parts = text.split(".");
+        if (parts.length !== 2) return false;
+        const expRaw = parts[0];
+        const sigRaw = parts[1];
+        if (!/^\d{1,16}$/.test(expRaw) || !sigRaw) return false;
+        const exp = Number(expRaw);
+        if (!Number.isFinite(exp) || !Number.isInteger(exp) || String(exp) !== expRaw) return false;
+        const now = Date.now();
+        if (exp <= now) return false;
+        if (exp > now + CHAIN_VERIFY_TOKEN_TTL_MS + 60000) return false;
+        const key = await chainVerifyKey(env);
+        if (!key) return false;
+        const expected = new Uint8Array(await crypto.subtle.sign("HMAC", key, te.encode(chainVerifySigningString(proxy, exp))));
+        let provided = null;
+        try {
+            provided = ub64(sigRaw);
+        } catch {
+            return false;
+        }
+        return constantTimeEqual(provided, expected);
+    } catch {
+        return false;
+    }
 }
 
 /**
@@ -5735,10 +5859,13 @@ async function checkChainProxy(proxy) {
 /**
  * POST /api/check：验证一个代理的可用性与出口信息。
  * 请求体非法返回 400 {ok:false, error}；验证结果一律 HTTP 200（成功 / 失败看 success 字段）。
+ * 验证成功时额外返回 `verifyToken`（绑定该代理字段的短期 HMAC 凭据，签发失败为空串），
+ * 供 POST /api/chain 免重复验证使用。
+ * @param {object} env Worker 环境
  * @param {Request} request 原始请求
  * @returns {Promise<Response>}
  */
-async function handleChainCheck(request) {
+async function handleChainCheck(env, request) {
     let payload;
     try {
         payload = await request.json();
@@ -5748,6 +5875,10 @@ async function handleChainCheck(request) {
     const parsed = parseChainProxyFields(payload);
     if (!parsed.ok) return json({ ok: false, error: parsed.error }, 400);
     const result = await checkChainProxy(parsed.proxy);
+    if (result && result.success === true) {
+        const verifyToken = await issueChainVerifyToken(env, parsed.proxy);
+        return json({ ...result, verifyToken });
+    }
     return json(result);
 }
 
@@ -5763,8 +5894,10 @@ async function handleChainList(env) {
 
 /**
  * POST /api/chain：添加一个链式落地节点。
- * 顺序：校验字段 → 轻量查重（不发网络）→ 自定义代理做可用性验证（CM 代理池条目已在面板验证过，不重复验证）
+ * 顺序：校验字段 → 轻量查重（不发网络）→ 验证（携带有效 verifyToken 则免重复验证，否则后端重新验证）
  * → 互斥区重读 KV / 定名 / 查重 / 写入。
+ * source 只影响命名（custom 用 name，cm 用 baseName 自动编号），**不再决定是否跳过验证**：
+ * 没有 / 无效 / 过期的 verifyToken 一律由后端重新执行代理可用性验证。
  * @param {object} env Worker 环境
  * @param {Request} request 原始请求
  * @returns {Promise<Response>}
@@ -5797,8 +5930,14 @@ async function handleChainAdd(env, request) {
         return json({ ok: false, code: "NAME_CONFLICT", error: "baseName 展开后的名称与保留命名规则冲突" }, 409);
     }
 
-    // 自定义代理添加前必须验证通过；CM 代理池条目在面板里已逐条验证，添加时不再重复验证
-    if (isCustom) {
+    // 添加前验证：只有服务端签发且仍在有效期内的 verifyToken 才能免重复验证；
+    // 没有 / 无效 / 过期一律由后端重新验证（custom 与 cm 走同一段逻辑，source 不再是开关）
+    const rawToken = typeof payload.verifyToken === "string" ? payload.verifyToken.trim() : "";
+    let verified = false;
+    if (rawToken && rawToken.length <= 512) {
+        verified = await verifyChainVerifyToken(env, proxy, rawToken);
+    }
+    if (!verified) {
         const check = await checkChainProxy(proxy);
         if (!check.success) {
             return json({
@@ -7217,7 +7356,7 @@ export default {
                 }
                 if (pathname === "/api/check") {
                     if (method !== "POST") return json({ ok: false, error: "请用 POST" }, 405);
-                    return await handleChainCheck(request);
+                    return await handleChainCheck(env, request);
                 }
                 if (pathname === "/api/chain") {
                     if (method === "GET") return await handleChainList(env);
@@ -7272,4 +7411,7 @@ export {
     renderChainProxy,
     renderLandingProxies,
     normalizeProxyBlock,
+    // 链式落地节点验证凭据（verifyToken）签发 / 校验：供自检 / 测试复用
+    issueChainVerifyToken,
+    verifyChainVerifyToken,
 };
