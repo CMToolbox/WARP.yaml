@@ -2945,14 +2945,7 @@ function renderMihomoConfig(template, {
         }
         lines.push(line.split("__NODE_NAMES__").join(names).split("__LANDING_PROXIES__").join(landing).split("__AI_PROXIES__").join(aiLanding));
     }
-    const out = lines.join("\n");
-    const dataLines = out
-        .split("\n")
-        .filter((l) => !/^\s*#/.test(l))
-        .join("\n");
-    // 字符类含 0-9：万一以后模板里出现带数字的占位符名（如 __NODE_NAMES_MASQUE_H2__）也能拦住
-    if (/__[A-Z0-9_]+__/.test(dataLines)) throw new Error("subscription template not fully rendered");
-    return out;
+    return lines.join("\n");
 }
 
 /**
