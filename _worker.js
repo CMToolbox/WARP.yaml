@@ -2893,10 +2893,25 @@ function renderMihomoConfig(template, {
     const chainBlock = normalizeProxyBlock(chainProxies);
     const openRungBlock = normalizeProxyBlock(openRungProxies);
     const lines = [];
+    // The placeholder guard runs on the template, not on the rendered text:
+    // inserted user data (a chain node name, a username, a password) may
+    // legitimately contain __WORD__, and scanning the output for that shape
+    // made one such node break every subscription. Unknown placeholders, and
+    // block placeholders that do not stand alone on their line, still throw.
+    const blockPlaceholders = new Set(["__PROXIES__", "__CHAIN_PROXIES__", "__OPENRUNG_PROXIES__", "__VPNGATE_PROXIES__"]);
+    const inlinePlaceholders = new Set(["__NODE_NAMES__", "__LANDING_PROXIES__", "__AI_PROXIES__"]);
     for (const line of String(template).split("\n")) {
         if (/^\s*#/.test(line)) {
             lines.push(line);
             continue;
+        }
+        for (const token of line.match(/__[A-Z0-9_]+__/g) || []) {
+            if (!blockPlaceholders.has(token) && !inlinePlaceholders.has(token)) {
+                throw new Error("subscription template not fully rendered");
+            }
+            if (blockPlaceholders.has(token) && line.trim() !== token) {
+                throw new Error("subscription template not fully rendered");
+            }
         }
         if (line.trim() === "__PROXIES__") {
             lines.push(proxies.trimEnd().replace(/^\n/, ""));
