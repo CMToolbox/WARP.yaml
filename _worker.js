@@ -2893,10 +2893,25 @@ function renderMihomoConfig(template, {
     const chainBlock = normalizeProxyBlock(chainProxies);
     const openRungBlock = normalizeProxyBlock(openRungProxies);
     const lines = [];
+    // The placeholder guard runs on the template, not on the rendered text:
+    // inserted user data (a chain node name, a username, a password) may
+    // legitimately contain __WORD__, and scanning the output for that shape
+    // made one such node break every subscription. Unknown placeholders, and
+    // block placeholders that do not stand alone on their line, still throw.
+    const blockPlaceholders = new Set(["__PROXIES__", "__CHAIN_PROXIES__", "__OPENRUNG_PROXIES__", "__VPNGATE_PROXIES__"]);
+    const inlinePlaceholders = new Set(["__NODE_NAMES__", "__LANDING_PROXIES__", "__AI_PROXIES__"]);
     for (const line of String(template).split("\n")) {
         if (/^\s*#/.test(line)) {
             lines.push(line);
             continue;
+        }
+        for (const token of line.match(/__[A-Z0-9_]+__/g) || []) {
+            if (!blockPlaceholders.has(token) && !inlinePlaceholders.has(token)) {
+                throw new Error("subscription template not fully rendered");
+            }
+            if (blockPlaceholders.has(token) && line.trim() !== token) {
+                throw new Error("subscription template not fully rendered");
+            }
         }
         if (line.trim() === "__PROXIES__") {
             lines.push(proxies.trimEnd().replace(/^\n/, ""));
@@ -2930,14 +2945,7 @@ function renderMihomoConfig(template, {
         }
         lines.push(line.split("__NODE_NAMES__").join(names).split("__LANDING_PROXIES__").join(landing).split("__AI_PROXIES__").join(aiLanding));
     }
-    const out = lines.join("\n");
-    const dataLines = out
-        .split("\n")
-        .filter((l) => !/^\s*#/.test(l))
-        .join("\n");
-    // 字符类含 0-9：万一以后模板里出现带数字的占位符名（如 __NODE_NAMES_MASQUE_H2__）也能拦住
-    if (/__[A-Z0-9_]+__/.test(dataLines)) throw new Error("subscription template not fully rendered");
-    return out;
+    return lines.join("\n");
 }
 
 /**
